@@ -1,0 +1,217 @@
+---
+title: "Section 2 - Data Wrangling"
+subtitle: "Differentiated Thyroid Cancer Recurrence (UCI) - IS6114 Project"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Load packages and data
+
+```{r}
+library(readxl)  # to read Excel files
+library(dplyr)   # to filter, select and change data
+library(tidyr)   # to reshape data
+
+df <- read_excel("data/raw/Thyroid_Diff.xlsx")
+```
+
+# Look at the data
+
+```{r}
+dim(df)    # number of rows and columns
+str(df)    # column names and types
+head(df)   # first 6 rows
+```
+
+The data has **383 rows and 17 columns**. `Age` is a number; all other columns are text.
+
+# Missing values
+
+```{r}
+colSums(is.na(df))   # number of missing values in each column
+```
+
+There are **no missing values**, so nothing needs to be filled or removed.
+
+# Duplicate rows
+
+```{r}
+sum(duplicated(df))   # number of duplicate rows
+```
+
+There are **19 duplicate rows**. We **keep** them, because there is no patient ID and two different patients can have the same values (most columns are categories).
+
+# Rename columns
+
+We give the columns short, clear names without spaces, and fix the spelling mistake "Radiothreapy".
+The TNM columns get descriptive names: `T` -> `tumor`, `N` -> `lymph_node_spread`, `M` -> `metastasis`.
+
+```{r}
+names(df) <- c("age", "gender", "smoking", "hx_smoking", "hx_radiotherapy",
+               "thyroid_function", "physical_exam", "adenopathy", "pathology",
+               "focality", "risk", "tumor", "lymph_node_spread", "metastasis", "stage",
+               "response", "recurred")
+names(df)
+```
+
+# Fix spelling mistakes in values
+
+```{r}
+df$pathology[df$pathology == "Hurthel cell"] <- "Hurthle cell"
+table(df$pathology)
+```
+
+# Convert data types
+
+Text columns are changed to **factor** (category) type.
+For columns that have a natural order (risk, tumor, lymph_node_spread, stage) we also give the order of the levels.
+
+```{r}
+# Categories without order
+df$gender           <- factor(df$gender)
+df$smoking          <- factor(df$smoking)
+df$hx_smoking       <- factor(df$hx_smoking)
+df$hx_radiotherapy  <- factor(df$hx_radiotherapy)
+df$thyroid_function <- factor(df$thyroid_function)
+df$physical_exam    <- factor(df$physical_exam)
+df$adenopathy       <- factor(df$adenopathy)
+df$pathology        <- factor(df$pathology)
+df$focality         <- factor(df$focality)
+df$metastasis       <- factor(df$metastasis)
+df$response         <- factor(df$response)
+df$recurred         <- factor(df$recurred, levels = c("No", "Yes"))
+
+# Categories with order (from low to high)
+df$risk    <- factor(df$risk,    levels = c("Low", "Intermediate", "High"), ordered = TRUE)
+df$tumor   <- factor(df$tumor, levels = c("T1a", "T1b", "T2", "T3a", "T3b", "T4a", "T4b"), ordered = TRUE)
+df$lymph_node_spread <- factor(df$lymph_node_spread, levels = c("N0", "N1a", "N1b"), ordered = TRUE)
+df$stage   <- factor(df$stage,   levels = c("I", "II", "III", "IVA", "IVB"), ordered = TRUE)
+
+str(df)
+```
+
+# Filtering (choose rows)
+
+```{r}
+# Patients whose cancer came back
+recurred_patients <- filter(df, recurred == "Yes")
+nrow(recurred_patients)
+
+# High risk patients only
+high_risk <- filter(df, risk == "High")
+nrow(high_risk)
+```
+
+# Subsetting (choose columns)
+
+```{r}
+# Only the personal (demographic) information
+demographics <- select(df, age, gender, smoking, hx_smoking, recurred)
+head(demographics)
+```
+
+# Merging (join two tables)
+
+We make a small table that explains each risk level, then join it to our data using the `risk` column.
+The result is saved in a **new table** (`risk_merged`), so the main table `df` does not change.
+
+```{r}
+risk_info <- data.frame(
+  risk = c("Low", "Intermediate", "High"),
+  risk_meaning = c("Small tumour inside the thyroid",
+                   "Some spread to lymph nodes or tissue",
+                   "Large spread or distant metastasis")
+)
+
+# Same type as df$risk (ordered factor), so the two tables can be joined
+risk_info$risk <- factor(risk_info$risk, levels = c("Low", "Intermediate", "High"), ordered = TRUE)
+
+risk_merged <- left_join(df, risk_info, by = "risk")
+
+head(select(risk_merged, risk, risk_meaning))
+nrow(risk_merged)   # still 383 patients
+```
+
+# Reshaping
+
+## Wide to long: `gather()`
+
+Three columns describe the patient's history, and all of them have the answers Yes / No:
+`smoking` (smokes now), `hx_smoking` (smoked before) and `hx_radiotherapy` (had radiotherapy before).
+We use `gather()` to put them in **long** format: one column for the factor name, and one column for the answer.
+Then we can calculate the recurrence rate for every factor and answer in one step.
+
+```{r}
+factors_long <- gather(df,
+                       key = "factor",     # new column for the old column names
+                       value = "answer",   # new column for the answers (Yes / No)
+                       smoking, hx_smoking, hx_radiotherapy)
+
+dim(factors_long)   # 383 patients x 3 factors = 1149 rows
+head(select(factors_long, factor, answer, recurred))
+
+# Recurrence rate for each factor and answer
+factor_rates <- summarise(group_by(factors_long, factor, answer),
+                          patients = n(),
+                          recurrence_rate = round(100 * mean(recurred == "Yes"), 1),
+                          .groups = "drop")
+factor_rates
+```
+
+Patients who smoke now had a recurrence rate of 67.3% compared with 22.5% for non-smokers.
+Patients with previous radiotherapy had a rate of 85.7%, but this group has only 7 patients, so this result is not very reliable.
+
+## Long to wide: `spread()`
+
+First we divide age into **age groups** with `cut()`. We use 55 as the last cut-off because doctors use age 55 in thyroid cancer staging.
+We put the age groups in a **separate small table** (`age_data`), so the main table `df` does not change.
+Then we count patients in each age group by recurrence (long format, 8 rows), and use `spread()` to make it **wide** (one row for each age group).
+
+```{r}
+# Step 1: make age groups in a separate table (df does not change)
+age_data <- data.frame(
+  age_group = cut(df$age,
+                  breaks = c(0, 29, 44, 54, Inf),
+                  labels = c("<30", "30-44", "45-54", "55+")),
+  recurred = df$recurred
+)
+head(age_data)
+
+# Step 2: count patients in each group (long format)
+age_counts <- count(age_data, age_group, recurred)
+age_counts
+
+# Step 3: change to wide format
+age_table <- spread(age_counts, key = recurred, value = n)
+
+# Clear column names and recurrence rate (%)
+names(age_table) <- c("age_group", "not_recurred", "recurred")
+age_table$recurrence_rate <- round(100 * age_table$recurred /
+                                   (age_table$not_recurred + age_table$recurred), 1)
+age_table
+```
+
+The recurrence rate is about 20% for patients younger than 55, but it jumps to **55%** for patients aged 55 and older.
+
+# Save the clean data
+
+```{r}
+saveRDS(df, "data/processed/thyroid_clean.rds")   # keeps the factor types
+write.csv(df, "data/processed/thyroid_clean.csv", row.names = FALSE)
+```
+
+# Summary
+
+1. No missing values were found.
+2. 19 duplicate rows were found and kept.
+3. Column names were made simple and clear (T, N, M renamed to tumor, lymph_node_spread, metastasis), and spelling mistakes were fixed.
+4. Text columns were converted to factors (ordered factors for risk, tumor, lymph_node_spread, stage).
+5. We used filtering, subsetting, merging and reshaping (`gather()` wide to long, `spread()` long to wide).
+6. We created age groups with `cut()` in a separate table, only for the `spread()` example.
+7. The clean data was saved for the next sections.
