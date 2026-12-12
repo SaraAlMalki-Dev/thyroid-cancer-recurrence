@@ -1,0 +1,177 @@
+---
+title: "Section 3 - Exploratory Data Analysis (EDA)"
+subtitle: "Differentiated Thyroid Cancer Recurrence (UCI) - IS6114 Project"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+# Plots are also saved as PNG files in the "figures" folder (for the report and slides)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 4.5, fig.path = "figures/eda-", dev = "png", dpi = 150)
+```
+
+# Load packages and data
+
+```{r}
+library(dplyr)    # to summarise data
+library(ggplot2)  # to draw plots
+
+# The clean data from Section 2
+df <- readRDS("data/processed/thyroid_clean.rds")
+
+# Two colours used in all plots: blue = No recurrence, orange = Recurred
+my_colors <- c("No" = "#257de0", "Yes" = "#f47230")
+```
+
+# Summary statistics
+
+## The target: how many patients had recurrence?
+
+```{r}
+table(df$recurred)                         # counts
+round(prop.table(table(df$recurred)) * 100, 1)   # percentages
+```
+
+## Age
+
+```{r}
+summary(df$age)   # min, quartiles, median, mean, max
+sd(df$age)        # standard deviation
+```
+
+## Age by recurrence
+
+```{r}
+summarise(group_by(df, recurred),
+          patients = n(),
+          mean_age = round(mean(age), 1),
+          median_age = median(age),
+          sd_age = round(sd(age), 1))
+```
+
+**Interpretation:**
+
+* 108 of 383 patients (28.2%) had recurrence and 275 (71.8%) did not, so the classes are **imbalanced**.
+* Age ranges from 15 to 82 years. The mean (40.9) is higher than the median (37), which means a few older patients pull the mean up.
+* Patients with recurrence are **older**: mean age 47.1 vs 38.4 years.
+
+# Plot 1: Bar chart of the target
+
+```{r plot1-target}
+ggplot(df, aes(x = recurred, fill = recurred)) +
+  geom_bar(width = 0.6) +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  scale_fill_manual(values = my_colors) +
+  labs(title = "Number of patients by recurrence",
+       x = "Recurred", y = "Number of patients") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+**Interpretation:** most patients did not have recurrence. Because the groups are not equal, we must not judge the model by accuracy alone (Section 5).
+
+# Plot 2: Histogram of age
+
+```{r plot2-age-hist}
+ggplot(df, aes(x = age)) +
+  geom_histogram(binwidth = 5, fill = "#257de0", color = "white") +
+  labs(title = "Distribution of age",
+       x = "Age (years)", y = "Number of patients") +
+  theme_minimal(base_size = 13)
+```
+
+**Interpretation:** most patients are between 25 and 50 years old. The distribution is **right-skewed**: there are fewer older patients, with a long tail up to 82 years.
+
+# Plot 3: Box plot of age by recurrence
+
+```{r plot3-age-box}
+ggplot(df, aes(x = recurred, y = age, fill = recurred)) +
+  geom_boxplot(width = 0.5) +
+  scale_fill_manual(values = my_colors) +
+  labs(title = "Age by recurrence",
+       x = "Recurred", y = "Age (years)") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+**Interpretation:** the box of the "Yes" group is higher and wider. Patients with recurrence are older (median 44.5 vs 36) and their ages are more spread out. In the "No" group, three dots appear above the line (ages 75–81). These are older patients without recurrence; they are unusual for this group, but they are real ages, not errors, so we keep them.
+
+# Plot 4: Recurrence by gender
+
+`position = "fill"` makes every bar 100% tall, so we can compare the **percentage** of recurrence for women and men.
+
+```{r plot4-gender}
+ggplot(df, aes(x = gender, fill = recurred)) +
+  geom_bar(position = "fill", width = 0.6) +
+  scale_fill_manual(values = my_colors) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Recurrence by gender",
+       x = "Gender (F = female, M = male)", y = "Percentage of patients", fill = "Recurred") +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+# Number of patients and recurrence rate (%) for each gender
+summarise(group_by(df, gender),
+          patients = n(),
+          recurrence_rate = round(100 * mean(recurred == "Yes"), 1))
+```
+
+**Interpretation:** most patients are women (312 of 383), because thyroid cancer is more common in women. But the recurrence rate is almost **3 times higher in men** (59.2%) than in women (21.2%).
+
+# Plot 5: Scatter plot of age and gender
+
+Age is our only numeric column, so we plot it for each gender and colour each patient by recurrence.
+`geom_jitter()` moves the points a little to the side so they do not cover each other.
+
+```{r plot5-scatter}
+ggplot(df, aes(x = gender, y = age, color = recurred)) +
+  geom_jitter(width = 0.25, height = 0, size = 2, alpha = 0.7) +
+  scale_color_manual(values = my_colors) +
+  labs(title = "Age and gender of each patient",
+       x = "Gender (F = female, M = male)", y = "Age (years)", color = "Recurred") +
+  theme_minimal(base_size = 13)
+```
+
+**Interpretation:** among women, most points are blue (no recurrence), and most women are younger than 50. Among men, orange points (recurrence) are much more common, and almost every man older than 60 had recurrence. Recurrence seems to be linked to both gender and age together.
+
+# Anomalies
+
+## Rare categories
+
+Some categories have very few patients. Results for them (for example 100%) are not reliable.
+
+```{r}
+table(df$stage)
+table(df$adenopathy)
+table(df$hx_radiotherapy)
+table(df$thyroid_function)
+```
+
+## Age outliers
+
+```{r}
+boxplot.stats(df$age)$out   # outliers among all patients
+
+# outliers inside the "No recurrence" group only
+boxplot.stats(df$age[df$recurred == "No"])$out
+```
+
+**Interpretation:**
+
+* Looking at all patients together, there are **no age outliers**; all ages (15–82) are realistic. Inside the "No" group only, three older patients (75–81) appear as outliers in the box plot (Plot 3).
+* Several categories have fewer than 10 patients (for example Stage III = 4, Stage IVA = 3, Adenopathy "Posterior" = 2, previous radiotherapy = 7). We should be careful when we interpret their recurrence rates.
+* Some groups have recurrence in every patient (for example Risk = High). This is useful for prediction, but the model may look very accurate mostly because of a few strong variables.
+
+# Summary of EDA findings
+
+1. 28.2% of patients had recurrence; the classes are imbalanced.
+2. Patients with recurrence are older on average (47 vs 38 years).
+3. Men are only 18.5% of the patients, but their recurrence rate is almost 3 times higher than women's (59.2% vs 21.2%).
+4. Recurrence is most common in older men.
+5. No missing values; no age outliers overall, but some categories are very small.
+
+These patterns will be tested with statistical tests and logistic regression in Section 4.
