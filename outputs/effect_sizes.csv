@@ -1,0 +1,7 @@
+"Variable","Measure","Effect_Size"
+"Age","Absolute Rank-Biserial Correlation",0.271
+"Gender","Cramer's V",0.328
+"Risk","Cramer's V",0.738
+"Stage","Cramer's V",0.505
+"Adenopathy","Cramer's V",0.64
+"Response","Cramer's V",0.899

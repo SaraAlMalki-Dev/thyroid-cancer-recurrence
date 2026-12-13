@@ -4,13 +4,19 @@ subtitle: "Differentiated Thyroid Cancer Recurrence (UCI) - IS6114 Project"
 output:
   html_document:
     toc: true
+    toc_float: true
+    toc_depth: 3
     number_sections: true
+    theme: flatly
+    highlight: textmate
+    code_folding: hide
+    self_contained: true
 ---
 
 ```{r setup, include=FALSE}
 # Plots are also saved as PNG files in the "figures" folder (for the report and slides)
-knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
-                      fig.width = 7, fig.height = 4.5, fig.path = "figures/eda-", dev = "png", dpi = 150)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                      fig.width = 7, fig.height = 4.5, fig.path = "figures/eda-", dev = "png", dpi = 300)
 ```
 
 # Load packages and data
@@ -20,7 +26,13 @@ library(dplyr)    # to summarise data
 library(ggplot2)  # to draw plots
 
 # The clean data from Section 2
-df <- readRDS("data/processed/thyroid_clean.rds")
+data_path <- "data/processed/thyroid_clean.rds"
+if (!file.exists(data_path)) stop("Run Section 2 from the project root first.")
+df <- readRDS(data_path)
+stopifnot(nrow(df) == 383, ncol(df) == 17, !anyNA(df),
+          identical(levels(df$recurred), c("No", "Yes")))
+dir.create("figures", showWarnings = FALSE)
+dir.create("outputs", showWarnings = FALSE)
 
 # Two colours used in all plots: blue = No recurrence, orange = Recurred
 my_colors <- c("No" = "#257de0", "Yes" = "#f47230")
@@ -97,7 +109,7 @@ ggplot(df, aes(x = recurred, y = age, fill = recurred)) +
   theme(legend.position = "none")
 ```
 
-**Interpretation:** the box of the "Yes" group is higher and wider. Patients with recurrence are older (median 44.5 vs 36) and their ages are more spread out. In the "No" group, three dots appear above the line (ages 75–81). These are older patients without recurrence; they are unusual for this group, but they are real ages, not errors, so we keep them.
+**Interpretation:** the box of the "Yes" group is higher and wider. Patients with recurrence are older (median 44.5 vs 36) and their ages are more spread out. In the "No" group, three dots appear above the line (ages 75–81). These are older patients without recurrence; they are unusual for this group, but they are plausible ages with no evidence of recording errors, so we keep them.
 
 # Plot 4: Recurrence by gender
 
@@ -120,7 +132,7 @@ summarise(group_by(df, gender),
           recurrence_rate = round(100 * mean(recurred == "Yes"), 1))
 ```
 
-**Interpretation:** most patients are women (312 of 383), because thyroid cancer is more common in women. But the recurrence rate is almost **3 times higher in men** (59.2%) than in women (21.2%).
+**Interpretation:** most patients are women (312 of 383), in this cohort. But the recurrence rate is almost **3 times higher in men** (59.2%) than in women (21.2%).
 
 # Plot 5: Scatter plot of age and gender
 
@@ -129,20 +141,76 @@ Age is our only numeric column, so we plot it for each gender and colour each pa
 
 ```{r plot5-scatter}
 ggplot(df, aes(x = gender, y = age, color = recurred)) +
-  geom_jitter(width = 0.25, height = 0, size = 2, alpha = 0.7) +
+  geom_point(position = position_jitter(width = 0.25, height = 0, seed = 6114), size = 2, alpha = 0.7) +
   scale_color_manual(values = my_colors) +
   labs(title = "Age and gender of each patient",
        x = "Gender (F = female, M = male)", y = "Age (years)", color = "Recurred") +
   theme_minimal(base_size = 13)
 ```
 
-**Interpretation:** among women, most points are blue (no recurrence), and most women are younger than 50. Among men, orange points (recurrence) are much more common, and almost every man older than 60 had recurrence. Recurrence seems to be linked to both gender and age together.
+**Interpretation:** among women, most points are blue (no recurrence), and most women are younger than 50. Among men, orange points (recurrence) are much more common, and almost every man older than 60 had recurrence. These descriptive patterns do not establish an age-by-gender interaction.
+
+# Clinical recurrence patterns
+
+The following plots compare observed recurrence proportions within clinical categories. Labels show the number of recurrence cases divided by the category size, making sparse groups visible. These are descriptive associations, not causal effects.
+
+```{r clinical-summary}
+clinical_rates <- function(variable) {
+  df %>% group_by(category = .data[[variable]]) %>%
+    summarise(patients = n(), cases = sum(recurred == "Yes"),
+              rate = cases / patients, .groups = "drop")
+}
+clinical_plot <- function(variable, title, x_label) {
+  rates <- clinical_rates(variable)
+  ggplot(rates, aes(category, rate)) +
+    geom_col(fill = my_colors[["Yes"]], width = 0.65) +
+    geom_text(aes(label = paste0(scales::percent(rate, accuracy = 0.1), " (", cases, "/", patients, ")")), hjust = -0.05, size = 3.3) +
+    coord_flip(clip = "off") +
+    scale_y_continuous(labels = scales::percent, limits = c(0, 1.35), breaks = seq(0, 1, .25)) +
+    labs(title = title, x = x_label, y = "Observed recurrence rate") +
+    theme_minimal(base_size = 13)
+}
+clinical_variables <- c("risk", "stage", "tumor", "lymph_node_spread", "adenopathy")
+clinical_table <- bind_rows(lapply(clinical_variables, function(v) {
+  clinical_rates(v) %>% mutate(variable = v, category = as.character(category))
+})) %>% select(variable, category, patients, cases, rate)
+write.csv(clinical_table, "outputs/eda_clinical_recurrence_rates.csv", row.names = FALSE)
+```
+
+## Risk and stage
+
+```{r plot6-risk}
+clinical_plot("risk", "Recurrence by risk category", "Risk")
+```
+
+```{r plot7-stage}
+clinical_plot("stage", "Recurrence by cancer stage", "Stage")
+```
+
+Observed recurrence increases across risk categories (12/249 low, 64/102 intermediate, 32/32 high). All patients in stages III, IVA and IVB had recurrence, but these groups contain only 4, 3 and 11 patients respectively. Risk and stage summarize clinical information and are not independent of TNM characteristics.
+
+## Tumor and lymph node spread
+
+```{r plot8-tnm, fig.height=5}
+clinical_plot("tumor", "Recurrence by tumor category", "Tumor (T)")
+clinical_plot("lymph_node_spread", "Recurrence by lymph node spread", "Nodes (N)")
+```
+
+```{r plot9-adenopathy}
+clinical_plot("adenopathy", "Recurrence by adenopathy", "Adenopathy")
+```
+
+These plots describe recurrence across tumor extent, nodal spread and adenopathy. They provide clinical context for the regression and predictive models in Sections 4 and 5. Small categories require particular caution.
+
+```{r clinical-table}
+knitr::kable(clinical_table %>% mutate(rate = scales::percent(rate, accuracy = 0.1)), caption = "Clinical category counts and observed recurrence rates")
+```
 
 # Anomalies
 
 ## Rare categories
 
-Some categories have very few patients. Results for them (for example 100%) are not reliable.
+Some categories have very few patients. Rates for small groups are uncertain and should not be generalized.
 
 ```{r}
 table(df$stage)
@@ -164,14 +232,16 @@ boxplot.stats(df$age[df$recurred == "No"])$out
 
 * Looking at all patients together, there are **no age outliers**; all ages (15–82) are realistic. Inside the "No" group only, three older patients (75–81) appear as outliers in the box plot (Plot 3).
 * Several categories have fewer than 10 patients (for example Stage III = 4, Stage IVA = 3, Adenopathy "Posterior" = 2, previous radiotherapy = 7). We should be careful when we interpret their recurrence rates.
-* Some groups have recurrence in every patient (for example Risk = High). This is useful for prediction, but the model may look very accurate mostly because of a few strong variables.
+* Some groups have recurrence in every patient (for example Risk = High). Such patterns can cause separation in logistic regression and may not generalize to new patients.
 
 # Summary of EDA findings
 
 1. 28.2% of patients had recurrence; the classes are imbalanced.
 2. Patients with recurrence are older on average (47 vs 38 years).
 3. Men are only 18.5% of the patients, but their recurrence rate is almost 3 times higher than women's (59.2% vs 21.2%).
-4. Recurrence is most common in older men.
+4. The age and gender plots suggest descriptive differences; no interaction is established.
 5. No missing values; no age outliers overall, but some categories are very small.
 
-These patterns will be tested with statistical tests and logistic regression in Section 4.
+6. Clinical risk, stage, tumor extent, nodal spread and adenopathy show descriptive differences in recurrence.
+
+Selected associations will be examined using statistical tests and logistic regression in Section 4. Full-cohort EDA is descriptive; it is not independent validation of the predictive model.

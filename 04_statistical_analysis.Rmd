@@ -1,0 +1,844 @@
+---
+title: "Section 4 - Statistical Analysis"
+subtitle: "Differentiated Thyroid Cancer Recurrence (UCI) - IS6114 Project"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = TRUE,
+  fig.width = 7,
+  fig.height = 4.5
+)
+```
+
+# Load Packages and Data
+
+In this section, statistical analyses are performed to investigate the relationships between selected patient characteristics and thyroid cancer recurrence.
+
+```{r load-data}
+# Load required packages
+library(dplyr)
+library(ggplot2)
+library(logistf)
+
+# Load the cleaned dataset from Section 2
+data_path <- "data/processed/thyroid_clean.rds"
+if (!file.exists(data_path)) stop("Open the project root before rendering.")
+df <- readRDS(data_path)
+stopifnot(!anyNA(df), identical(levels(df$recurred), c("No", "Yes")))
+
+# Check dataset dimensions
+dim(df)
+
+# Check target variable distribution
+table(df$recurred)
+
+# Check missing values
+colSums(is.na(df))
+```
+
+# Statistical Hypothesis Testing
+
+This section investigates whether selected patient characteristics are statistically associated with thyroid cancer recurrence.
+
+The significance level is set at 0.05 (5%). The null hypothesis (H0) assumes that there is no statistically significant association or difference, while the alternative hypothesis (H1) assumes that an association or difference exists.
+
+## Age and Recurrence
+
+The Mann-Whitney U test (also known as the Wilcoxon rank-sum test) is used to compare the age distributions of patients with and without recurrence. This non-parametric test is appropriate for comparing two independent groups without assuming normally distributed data.
+
+```{r age-test}
+# Summarize age by recurrence status
+age_summary <- df %>%
+  group_by(recurred) %>%
+  summarise(
+    patients = n(),
+    mean_age = round(mean(age, na.rm = TRUE), 1),
+    median_age = median(age, na.rm = TRUE),
+    sd_age = round(sd(age, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+age_summary
+
+# Perform Mann-Whitney U test
+age_test <- wilcox.test(age ~ recurred, data = df)
+
+age_test
+```
+
+**Interpretation:**
+
+The Mann-Whitney U test showed a statistically significant difference in age distributions between patients with and without recurrence (W = 10,820, p < 0.001).
+
+Patients with recurrence were generally older than those without recurrence, as reflected by their higher median age (44.5 versus 36 years).
+
+Therefore, we reject the null hypothesis and conclude that age is statistically associated with recurrence in this dataset. However, this finding does not establish a causal relationship.
+
+## Gender and Recurrence
+
+The Chi-square test of independence is used to examine whether gender is statistically associated with thyroid cancer recurrence.
+
+```{r gender-test}
+# Create a contingency table
+gender_table <- table(df$gender, df$recurred)
+
+gender_table
+
+# Perform Chi-square test
+gender_test <- chisq.test(gender_table)
+
+gender_test
+
+# Check expected frequencies
+gender_test$expected
+
+# Calculate recurrence rates by gender
+gender_rates <- prop.table(gender_table, margin = 1) * 100
+
+round(gender_rates, 1)
+```
+
+**Interpretation:**
+
+The Chi-square test showed a statistically significant association between gender and thyroid cancer recurrence (χ² = 39.397, df = 1, p < 0.001).
+
+The recurrence rate was higher among male patients (59.2%) compared with female patients (21.2%).
+
+Therefore, we reject the null hypothesis and conclude that gender is statistically associated with recurrence in this dataset. However, this association does not imply causation.
+
+## Risk and Recurrence
+
+The Chi-square test of independence is used to examine the relationship between the risk category and thyroid cancer recurrence.
+
+```{r risk-test}
+# Create a contingency table
+risk_table <- table(df$risk, df$recurred)
+
+risk_table
+
+# Perform Chi-square test
+risk_test <- chisq.test(risk_table)
+
+risk_test
+
+# Check expected frequencies
+risk_test$expected
+
+# Calculate recurrence rates by risk category
+risk_rates <- prop.table(risk_table, margin = 1) * 100
+
+round(risk_rates, 1)
+```
+
+**Interpretation:**
+
+The Chi-square test revealed a statistically significant association between risk category and thyroid cancer recurrence (χ² = 208.83, df = 2, p < 0.001).
+
+The recurrence rate increased across risk categories: 4.8% in the Low-risk group, 62.7% in the Intermediate-risk group, and 100% in the High-risk group.
+
+Therefore, we reject the null hypothesis and conclude that risk category is statistically associated with recurrence in this dataset. However, this association does not establish causation.
+
+## Stage and Recurrence
+
+The association between cancer stage and thyroid cancer recurrence is examined using the Chi-square test. Fisher's Exact Test is also performed because some expected cell frequencies may be below 5.
+
+```{r stage-test}
+# Create a contingency table
+stage_table <- table(df$stage, df$recurred)
+
+stage_table
+
+# Perform Chi-square test
+stage_test <- suppressWarnings(chisq.test(stage_table))
+
+stage_test
+
+# Check expected frequencies
+stage_test$expected
+
+# Perform Fisher's Exact Test
+stage_fisher <- fisher.test(stage_table)
+
+stage_fisher
+
+# Calculate recurrence rates by stage
+stage_rates <- prop.table(stage_table, margin = 1) * 100
+
+round(stage_rates, 1)
+```
+
+**Interpretation:**
+
+Fisher's Exact Test revealed a statistically significant association between cancer stage and recurrence (p < 0.001).
+
+The recurrence rate was 19.5% in Stage I and 78.1% in Stage II. All patients observed in stages III, IVA, and IVB experienced recurrence. However, these advanced-stage categories had relatively small sample sizes, so their recurrence rates should be interpreted with caution.
+
+Since several expected cell frequencies were below 5, Fisher's Exact Test was considered more appropriate for the final statistical conclusion than the Pearson Chi-square approximation.
+
+Therefore, we reject the null hypothesis and conclude that cancer stage is statistically associated with recurrence in this dataset.
+
+## Adenopathy and Recurrence
+
+The relationship between adenopathy and thyroid cancer recurrence is examined using the Chi-square test and Fisher's Exact Test because some categories have small expected frequencies.
+
+```{r adenopathy-test}
+# Create a contingency table
+adenopathy_table <- table(df$adenopathy, df$recurred)
+
+adenopathy_table
+
+# Perform Chi-square test
+adenopathy_test <- suppressWarnings(chisq.test(adenopathy_table))
+
+adenopathy_test
+
+# Check expected frequencies
+adenopathy_test$expected
+
+# Perform Fisher's Exact Test
+adenopathy_fisher <- fisher.test(adenopathy_table)
+
+adenopathy_fisher
+
+# Calculate recurrence rates by adenopathy category
+adenopathy_rates <- prop.table(adenopathy_table, margin = 1) * 100
+
+round(adenopathy_rates, 1)
+```
+
+**Interpretation:**
+
+Fisher's Exact Test revealed a statistically significant association between adenopathy and thyroid cancer recurrence (p < 0.001).
+
+Patients without adenopathy had a recurrence rate of 10.8%, whereas higher recurrence rates were observed in several adenopathy categories.
+
+Since some expected cell frequencies were below 5, Fisher's Exact Test was used as the basis for the final statistical conclusion.
+
+Therefore, we reject the null hypothesis and conclude that adenopathy is statistically associated with recurrence in this dataset. However, categories with small sample sizes should be interpreted cautiously, and the association does not establish causation.
+
+## Response and Recurrence
+
+The association between treatment response and thyroid cancer recurrence is examined using the Chi-square test of independence.
+
+```{r response-test}
+# Create a contingency table
+response_table <- table(df$response, df$recurred)
+
+response_table
+
+# Perform Chi-square test
+response_test <- chisq.test(response_table)
+
+response_test
+
+# Check expected frequencies
+response_test$expected
+
+# Calculate recurrence rates by response category
+response_rates <- prop.table(response_table, margin = 1) * 100
+
+round(response_rates, 1)
+```
+
+**Interpretation:**
+
+The Chi-square test revealed a statistically significant association between treatment response and thyroid cancer recurrence (χ² = 309.47, df = 3, p < 0.001).
+
+The recurrence rates differed considerably across treatment response categories. Patients with structural incomplete response showed a particularly high recurrence rate, whereas patients with excellent response showed a very low recurrence rate.
+
+Therefore, we reject the null hypothesis and conclude that treatment response is statistically associated with recurrence in this dataset.
+
+However, treatment response may be recorded after treatment and may contain information that is not available at the time of diagnosis. Therefore, it will be excluded from the machine learning predictors to avoid potential data leakage.
+
+# Effect Size Analysis
+
+Statistical significance does not necessarily indicate
+the strength of an association. Therefore, effect sizes
+were calculated to quantify the magnitude of the
+relationships between the selected variables and
+thyroid cancer recurrence.
+
+```{r effect-size}
+
+# Rank-biserial correlation for age
+n_no <- sum(df$recurred == "No")
+n_yes <- sum(df$recurred == "Yes")
+
+age_u <- as.numeric(age_test$statistic)
+
+age_effect <- abs(
+  1 - (2 * age_u) / (n_no * n_yes)
+)
+
+# Function to calculate Cramer's V
+cramers_v <- function(tab) {
+
+  chi <- suppressWarnings(
+    chisq.test(tab, correct = FALSE)
+  )
+
+  n <- sum(tab)
+
+  k <- min(nrow(tab) - 1,
+           ncol(tab) - 1)
+
+  sqrt(as.numeric(chi$statistic) / (n * k))
+}
+
+# Create effect size summary
+effect_summary <- data.frame(
+  Variable = c(
+    "Age",
+    "Gender",
+    "Risk",
+    "Stage",
+    "Adenopathy",
+    "Response"
+  ),
+
+  Measure = c(
+    "Absolute Rank-Biserial Correlation",
+    rep("Cramer's V", 5)
+  ),
+
+  Effect_Size = round(c(
+    age_effect,
+    cramers_v(gender_table),
+    cramers_v(risk_table),
+    cramers_v(stage_table),
+    cramers_v(adenopathy_table),
+    cramers_v(response_table)
+  ), 3)
+)
+
+knitr::kable(
+  effect_summary,
+  caption = "Effect sizes of associations with recurrence"
+)
+
+```
+
+## Interpretation of Effect Sizes
+
+Treatment response demonstrated the strongest association with recurrence (Cramér's V = 0.899), followed by risk classification (0.738), adenopathy (0.640), and cancer stage (0.505). Gender showed a moderate association (0.328).
+
+Age had an absolute rank-biserial correlation of 0.271, indicating a modest difference between the recurrence and non-recurrence groups.
+
+These findings provide additional information beyond statistical significance. However, the observed associations do not establish causality or independent predictive effects.
+
+# Multiple Testing Correction
+
+Since multiple statistical hypothesis tests were
+performed, the Holm correction was applied to
+control the family-wise error rate.
+
+```{r multiple-testing}
+
+# Collect original p-values
+statistical_summary <- data.frame(
+
+  Variable = c(
+    "Age",
+    "Gender",
+    "Risk",
+    "Stage",
+    "Adenopathy",
+    "Response"
+  ),
+
+  Test = c(
+    "Mann-Whitney U",
+    "Chi-square",
+    "Chi-square",
+    "Fisher's Exact",
+    "Fisher's Exact",
+    "Chi-square"
+  ),
+
+  P_Value = c(
+    age_test$p.value,
+    gender_test$p.value,
+    risk_test$p.value,
+    stage_fisher$p.value,
+    adenopathy_fisher$p.value,
+    response_test$p.value
+  )
+)
+
+# Holm correction
+statistical_summary$Adjusted_P_Value <-
+  p.adjust(
+    statistical_summary$P_Value,
+    method = "holm"
+  )
+
+# Determine statistical significance
+statistical_summary$Significant <-
+  ifelse(
+    statistical_summary$Adjusted_P_Value < 0.05,
+    "Yes",
+    "No"
+  )
+
+# Format p-values without rounding them to zero
+display_summary <- statistical_summary
+
+display_summary$P_Value <- format.pval(
+  statistical_summary$P_Value,
+  digits = 4,
+  eps = 2.2e-16
+)
+
+display_summary$Adjusted_P_Value <- format.pval(
+  statistical_summary$Adjusted_P_Value,
+  digits = 4,
+  eps = 2.2e-16
+)
+
+knitr::kable(
+  display_summary,
+  caption = "Statistical tests with Holm-adjusted p-values"
+)
+
+```
+
+
+## Interpretation of Adjusted P-values
+
+After applying the Holm correction, all six variables remained statistically significant at the 0.05 significance level. This indicates that the observed associations with thyroid cancer recurrence remained significant after accounting for multiple hypothesis testing.
+
+
+# Logistic Regression Analysis
+
+Logistic regression was selected because the outcome
+variable is binary (recurrence or non-recurrence).
+
+A multivariable model was developed to investigate
+the adjusted associations between selected demographic
+and clinical characteristics and recurrence. Risk and stage were excluded to reduce overlap with TNM predictors; adenopathy was excluded to reduce overlap with lymph node involvement. Treatment response was excluded because it may not be available at the intended prediction time. Age is expressed per ten years. Reference categories are female, T1a, N0, M0 and Uni-Focal.
+
+```{r prepare-regression-data}
+
+# Prepare data for regression
+reg_data <- df %>%
+  mutate(
+
+    # Binary outcome: 1 = recurrence
+    recurred_binary = ifelse(
+      recurred == "Yes", 1, 0
+    ),
+
+    # Age in 10-year units
+    age_10 = age / 10,
+
+    # Set reference categories
+    gender = factor(
+      gender,
+      levels = c("F", "M")
+    ),
+
+    tumor = factor(
+      as.character(tumor),
+      levels = c(
+        "T1a", "T1b", "T2",
+        "T3a", "T3b", "T4a", "T4b"
+      ),
+      ordered = FALSE
+    ),
+
+    lymph_node_spread = factor(
+      as.character(lymph_node_spread),
+      levels = c("N0", "N1a", "N1b"),
+      ordered = FALSE
+    ),
+
+    metastasis = factor(
+      metastasis,
+      levels = c("M0", "M1")
+    ),
+
+    focality = factor(
+      focality,
+      levels = c("Uni-Focal", "Multi-Focal")
+    )
+  )
+
+# Check prepared data
+table(reg_data$recurred_binary)
+
+str(reg_data[, c(
+  "recurred_binary",
+  "age_10",
+  "gender",
+  "tumor",
+  "lymph_node_spread",
+  "metastasis",
+  "focality"
+)])
+
+```
+
+## Standard Logistic Regression
+
+A standard logistic regression model was initially
+fitted to assess coefficient stability and potential
+separation problems.
+
+```{r standard-logistic-regression, warning=TRUE}
+
+standard_model <- glm(
+  recurred_binary ~ age_10 +
+    gender +
+    tumor +
+    lymph_node_spread +
+    metastasis +
+    focality,
+
+  data = reg_data,
+  family = binomial(link = "logit")
+)
+
+# Model summary
+summary(standard_model)
+
+# Check convergence
+standard_model$converged
+
+# Examine fitted probabilities
+range(fitted(standard_model))
+
+```
+
+## Interpretation of Standard Logistic Regression
+
+The standard logistic regression model produced a warning indicating that fitted probabilities were numerically equal to zero or one. Extremely large coefficients and standard errors were observed for tumor category T4b and distant metastasis (M1), suggesting separation and unstable parameter estimates.
+
+Although the model reported convergence, these findings indicate that conventional maximum likelihood estimates may be unreliable. Therefore, Firth's penalized logistic regression was adopted for the primary regression analysis.
+
+
+## Firth Logistic Regression
+
+The chi-square approximation warnings for stage and adenopathy are suppressed only because Fisher’s exact tests are used for inference.
+
+Some clinical categories contain very few observations
+or exclusively recurrence cases. Such patterns may
+lead to complete or quasi-complete separation.
+
+Firth's penalized logistic regression was therefore
+used to reduce estimation bias and obtain finite
+coefficient estimates.
+
+```{r firth-logistic-regression, warning=TRUE}
+
+firth_model <- logistf(
+
+  recurred_binary ~ age_10 +
+    gender +
+    tumor +
+    lymph_node_spread +
+    metastasis +
+    focality,
+
+  data = reg_data,
+
+  firth = TRUE,
+  pl = TRUE
+)
+
+# Display model results
+summary(firth_model)
+
+```
+
+
+## Adjusted Odds Ratios and Confidence Intervals
+
+Adjusted odds ratios and 95% confidence intervals
+were calculated to interpret the associations between
+the selected predictors and recurrence.
+
+```{r odds-ratios}
+
+or_results <- data.frame(
+
+  Variable = names(coef(firth_model)),
+
+  Coefficient = as.numeric(
+    coef(firth_model)
+  ),
+
+  Odds_Ratio = exp(
+    coef(firth_model)
+  ),
+
+  CI_Lower = exp(
+    firth_model$ci.lower
+  ),
+
+  CI_Upper = exp(
+    firth_model$ci.upper
+  ),
+
+  P_Value = firth_model$prob,
+
+  row.names = NULL
+)
+
+# Remove intercept from the interpretation table
+or_results <- or_results %>%
+  filter(Variable != "(Intercept)")
+
+# Statistical significance
+or_results$Significant <- ifelse(
+  or_results$P_Value < 0.05,
+  "Yes",
+  "No"
+)
+
+# Format results for presentation
+or_display <- or_results
+
+or_display$P_Value <- format.pval(
+  or_results$P_Value,
+  digits = 4,
+  eps = 2.2e-16
+)
+
+knitr::kable(
+  or_display,
+  digits = 3,
+  caption = paste(
+    "Adjusted odds ratios and 95% confidence",
+    "intervals from Firth logistic regression"
+  )
+)
+
+```
+
+
+## Forest Plot of Adjusted Odds Ratios
+
+A forest plot was created to visualize the adjusted
+odds ratios and their 95% confidence intervals.
+A logarithmic scale was used because the estimated
+odds ratios vary considerably in magnitude.
+
+```{r forest-plot, fig.width=9, fig.height=7}
+
+# Create readable predictor labels
+forest_data <- or_results %>%
+  mutate(
+    Predictor = recode(
+      Variable,
+      "age_10" = "Age (per 10 years)",
+      "genderM" = "Male vs Female",
+      "tumorT1b" = "T1b vs T1a",
+      "tumorT2" = "T2 vs T1a",
+      "tumorT3a" = "T3a vs T1a",
+      "tumorT3b" = "T3b vs T1a",
+      "tumorT4a" = "T4a vs T1a",
+      "tumorT4b" = "T4b vs T1a",
+      "lymph_node_spreadN1a" = "N1a vs N0",
+      "lymph_node_spreadN1b" = "N1b vs N0",
+      "metastasisM1" = "M1 vs M0",
+      "focalityMulti-Focal" =
+        "Multi-Focal vs Uni-Focal"
+    )
+  )
+
+# Preserve predictor order
+forest_data$Predictor <- factor(
+  forest_data$Predictor,
+  levels = rev(forest_data$Predictor)
+)
+
+# Create forest plot
+forest_plot <- ggplot(
+  forest_data,
+  aes(
+    x = Odds_Ratio,
+    y = Predictor,
+    color = Significant
+  )
+) +
+
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+
+  geom_segment(
+    aes(
+      x = CI_Lower,
+      xend = CI_Upper,
+      yend = Predictor
+    ),
+    linewidth = 0.8
+  ) +
+
+  geom_point(size = 3) +
+
+  scale_x_log10() +
+
+  scale_color_manual(
+    values = c(
+      "Yes" = "#257de0",
+      "No" = "#999999"
+    )
+  ) +
+
+  labs(
+    title = "Adjusted Odds Ratios for Recurrence",
+    subtitle = "Firth Logistic Regression",
+    x = "Adjusted Odds Ratio (Log Scale)",
+    y = NULL,
+    color = "Statistically Significant",
+    caption = "Error bars represent 95% confidence intervals."
+  ) +
+
+  theme_minimal(base_size = 12) +
+
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+print(forest_plot)
+
+# Save plot for the final report
+dir.create(
+  "figures",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+ggsave(
+  filename = "figures/statistical_forest_plot.png",
+  plot = forest_plot,
+  width = 9,
+  height = 7,
+  dpi = 300
+)
+
+```
+
+## Interpretation of Firth Logistic Regression Results
+
+The multivariable Firth logistic regression model identified several statistically significant factors associated with differentiated thyroid cancer recurrence after adjustment for other selected predictors.
+
+**Age:** Each additional ten years of age was associated with a 43.2% increase in the odds of recurrence (OR = 1.432, 95% CI: 1.118–1.848, p = 0.0044).
+
+**Gender:** Male patients had approximately 3.57 times the odds of recurrence compared with female patients (OR = 3.573, 95% CI: 1.568–8.231, p = 0.0025).
+
+**Tumor classification:** Tumor categories T3a, T3b, and T4a were significantly associated with higher odds of recurrence compared with the reference category T1a. However, the wide confidence intervals indicate substantial uncertainty in the magnitude of these associations.
+
+**Lymph node involvement:** Patients classified as N1a and N1b had significantly higher odds of recurrence than patients classified as N0. In particular, N1b was associated with approximately 24 times the odds of recurrence (OR = 24.009, 95% CI: 10.641–59.021).
+
+**Metastasis and focality:** Distant metastasis and multifocality did not reach statistical significance in the adjusted model. This does not necessarily indicate an absence of association, particularly given the limited number of observations in some categories.
+
+Overall, age, gender, selected tumor categories, and lymph node involvement showed significant adjusted associations with recurrence. These results should be interpreted as statistical associations rather than causal relationships.
+
+
+# Export Statistical Results
+
+The statistical results were exported as CSV files
+to support reproducibility and facilitate the
+preparation of the final project report.
+
+```{r export-statistical-results}
+
+# Create output directory
+dir.create(
+  "outputs",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+# Export effect sizes
+write.csv(
+  effect_summary,
+  "outputs/effect_sizes.csv",
+  row.names = FALSE
+)
+
+# Export statistical tests
+write.csv(
+  statistical_summary,
+  "outputs/statistical_tests.csv",
+  row.names = FALSE
+)
+
+# Export regression results
+write.csv(
+  or_results,
+  "outputs/firth_regression_results.csv",
+  row.names = FALSE
+)
+
+# Save fitted regression model
+saveRDS(
+  firth_model,
+  "outputs/firth_statistical_model.rds"
+)
+
+# Verify saved files
+list.files("outputs")
+
+```
+
+# Statistical Analysis Limitations
+
+- **Limited sample size:** The dataset contains 383 observations, with relatively few patients in several advanced clinical categories.
+
+- **Sparse categories and separation:** Some clinical categories contain exclusively recurrence cases, resulting in unstable conventional logistic regression estimates. Firth's penalized logistic regression was used to address this issue.
+
+- **Wide confidence intervals:** Several tumor and metastasis categories produced wide confidence intervals, indicating considerable uncertainty in their estimated effects.
+
+- **Potential overlap between predictors:** Risk, overall stage, and adenopathy were excluded from the multivariable model to reduce redundancy with selected clinical predictors.
+
+- **Potential information leakage:** Treatment response was examined in the univariate analysis but excluded from the multivariable model to maintain consistency with the early prediction objective.
+
+- **Identical records:** The absence of unique patient identifiers prevents confirmation that identical records represent independent patients, which may affect statistical inference.
+
+- **Model assumptions:** The model assumes a linear relationship between age and the log-odds of recurrence. This assumption was not formally assessed.
+
+- **Observational data:** The identified associations cannot establish causal relationships.
+
+- **Generalizability:** External validation is required before the findings can be generalized to other patient populations.
+
+
+# Summary of Statistical Findings
+
+The statistical analysis identified significant associations between thyroid cancer recurrence and age, gender, risk classification, cancer stage, adenopathy, and treatment response.
+
+All six hypothesis tests remained statistically significant after applying the Holm correction for multiple comparisons.
+
+Effect size analysis showed that treatment response, risk classification, and adenopathy had the strongest observed categorical associations with recurrence.
+
+Conventional logistic regression revealed separation-related estimation problems. Therefore, Firth's penalized logistic regression was applied to obtain more stable parameter estimates.
+
+The regression coefficient p-values are nominal (not Holm-adjusted). The adjusted regression analysis identified age, male gender, selected advanced tumor categories, and lymph node involvement as statistically significant factors associated with recurrence.
+
+These findings provide a statistical foundation for the subsequent machine learning analysis, which will evaluate predictive performance using cross-validation, hyperparameter tuning, and held-out test-set evaluation.
+
+
+# Reproducibility and Session Information
+
+The following records the R version and loaded packages used to render this document. The saved full-data regression model is for statistical inference, not for evaluation on the machine learning test set.
+
+```{r session-info}
+sessionInfo()
+```

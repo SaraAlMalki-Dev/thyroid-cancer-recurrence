@@ -4,11 +4,17 @@ subtitle: "Differentiated Thyroid Cancer Recurrence (UCI) - IS6114 Project"
 output:
   html_document:
     toc: true
+    toc_float: true
+    toc_depth: 3
     number_sections: true
+    theme: flatly
+    highlight: textmate
+    code_folding: hide
+    self_contained: true
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE)
 ```
 
 # Load packages and data
@@ -18,7 +24,11 @@ library(readxl)  # to read Excel files
 library(dplyr)   # to filter, select and change data
 library(tidyr)   # to reshape data
 
-df <- read_excel("data/raw/Thyroid_Diff.xlsx")
+data_path <- "data/raw/Thyroid_Diff.xlsx"
+if (!file.exists(data_path)) stop("Open the project root before rendering.")
+df <- read_excel(data_path)
+raw_df <- df
+stopifnot(nrow(df) == 383, ncol(df) == 17)
 ```
 
 # Look at the data
@@ -45,7 +55,7 @@ There are **no missing values**, so nothing needs to be filled or removed.
 sum(duplicated(df))   # number of duplicate rows
 ```
 
-There are **19 duplicate rows**. We **keep** them, because there is no patient ID and two different patients can have the same values (most columns are categories).
+There are **19 rows identical to earlier rows** (excluding the first occurrence). We **keep** them, because there is no patient ID and two different patients can have the same values (most columns are categories).
 
 # Rename columns
 
@@ -124,9 +134,9 @@ The result is saved in a **new table** (`risk_merged`), so the main table `df` d
 ```{r}
 risk_info <- data.frame(
   risk = c("Low", "Intermediate", "High"),
-  risk_meaning = c("Small tumour inside the thyroid",
-                   "Some spread to lymph nodes or tissue",
-                   "Large spread or distant metastasis")
+  risk_meaning = c("Low recurrence-risk category",
+                   "Intermediate recurrence-risk category",
+                   "High recurrence-risk category")
 )
 
 # Same type as df$risk (ordered factor), so the two tables can be joined
@@ -136,22 +146,23 @@ risk_merged <- left_join(df, risk_info, by = "risk")
 
 head(select(risk_merged, risk, risk_meaning))
 nrow(risk_merged)   # still 383 patients
+stopifnot(nrow(risk_merged) == nrow(df), !anyNA(risk_merged$risk_meaning))
 ```
 
 # Reshaping
 
-## Wide to long: `gather()`
+## Wide to long: `pivot_longer()`
 
 Three columns describe the patient's history, and all of them have the answers Yes / No:
 `smoking` (smokes now), `hx_smoking` (smoked before) and `hx_radiotherapy` (had radiotherapy before).
-We use `gather()` to put them in **long** format: one column for the factor name, and one column for the answer.
+We use `pivot_longer()` to put them in **long** format: one column for the factor name, and one column for the answer.
 Then we can calculate the recurrence rate for every factor and answer in one step.
 
 ```{r}
-factors_long <- gather(df,
-                       key = "factor",     # new column for the old column names
-                       value = "answer",   # new column for the answers (Yes / No)
-                       smoking, hx_smoking, hx_radiotherapy)
+factors_long <- pivot_longer(df,
+  cols = c(smoking, hx_smoking, hx_radiotherapy),
+  names_to = "factor", values_to = "answer")
+stopifnot(nrow(factors_long) == 3 * nrow(df))
 
 dim(factors_long)   # 383 patients x 3 factors = 1149 rows
 head(select(factors_long, factor, answer, recurred))
@@ -165,13 +176,13 @@ factor_rates
 ```
 
 Patients who smoke now had a recurrence rate of 67.3% compared with 22.5% for non-smokers.
-Patients with previous radiotherapy had a rate of 85.7%, but this group has only 7 patients, so this result is not very reliable.
+Patients with previous radiotherapy had a rate of 85.7%, but this group has only 7 patients, so this estimate is uncertain.
 
-## Long to wide: `spread()`
+## Long to wide: `pivot_wider()`
 
 First we divide age into **age groups** with `cut()`. We use 55 as the last cut-off because doctors use age 55 in thyroid cancer staging.
 We put the age groups in a **separate small table** (`age_data`), so the main table `df` does not change.
-Then we count patients in each age group by recurrence (long format, 8 rows), and use `spread()` to make it **wide** (one row for each age group).
+Then we count patients in each age group by recurrence (long format, 8 rows), and use `pivot_wider()` to make it **wide** (one row for each age group).
 
 ```{r}
 # Step 1: make age groups in a separate table (df does not change)
@@ -188,7 +199,9 @@ age_counts <- count(age_data, age_group, recurred)
 age_counts
 
 # Step 3: change to wide format
-age_table <- spread(age_counts, key = recurred, value = n)
+age_table <- pivot_wider(age_counts, names_from = recurred,
+                         values_from = n, values_fill = 0) %>%
+  select(age_group, No, Yes)
 
 # Clear column names and recurrence rate (%)
 names(age_table) <- c("age_group", "not_recurred", "recurred")
@@ -197,11 +210,33 @@ age_table$recurrence_rate <- round(100 * age_table$recurred /
 age_table
 ```
 
-The recurrence rate is about 20% for patients younger than 55, but it jumps to **55%** for patients aged 55 and older.
+The table describes observed recurrence rates by age group; these are unadjusted sample estimates.
+
+# Final data quality validation
+
+The analytical dataset retains the original patients and variables. Auxiliary tables are not used to overwrite it. Categorical values are standardized through consistent names and factor levels; age remains in years because scaling is not needed at this stage.
+
+```{r quality-validation}
+stopifnot(identical(dim(df), dim(raw_df)),
+          !anyNA(df), all(is.finite(df$age)),
+          all(df$age >= 0 & df$age <= 120),
+          sum(vapply(df, is.factor, logical(1))) == 16,
+          identical(levels(df$recurred), c("No", "Yes")),
+          identical(as.integer(table(df$recurred)), c(275L, 108L)),
+          sum(duplicated(df)) == sum(duplicated(raw_df)))
+quality_summary <- data.frame(
+  Check = c("Records", "Variables", "Missing values", "Identical rows beyond first", "Factor columns"),
+  Before = c(nrow(raw_df), ncol(raw_df), sum(is.na(raw_df)), sum(duplicated(raw_df)), sum(vapply(raw_df, is.factor, logical(1)))),
+  After = c(nrow(df), ncol(df), sum(is.na(df)), sum(duplicated(df)), sum(vapply(df, is.factor, logical(1)))))
+knitr::kable(quality_summary, caption = "Data quality before and after wrangling")
+```
+
+Identical records are retained because patient identifiers are unavailable; this does not establish that they represent distinct patients. Section 5 addresses identical predictor profiles during splitting.
 
 # Save the clean data
 
 ```{r}
+dir.create("data/processed", recursive = TRUE, showWarnings = FALSE)
 saveRDS(df, "data/processed/thyroid_clean.rds")   # keeps the factor types
 write.csv(df, "data/processed/thyroid_clean.csv", row.names = FALSE)
 ```
@@ -212,6 +247,6 @@ write.csv(df, "data/processed/thyroid_clean.csv", row.names = FALSE)
 2. 19 duplicate rows were found and kept.
 3. Column names were made simple and clear (T, N, M renamed to tumor, lymph_node_spread, metastasis), and spelling mistakes were fixed.
 4. Text columns were converted to factors (ordered factors for risk, tumor, lymph_node_spread, stage).
-5. We used filtering, subsetting, merging and reshaping (`gather()` wide to long, `spread()` long to wide).
-6. We created age groups with `cut()` in a separate table, only for the `spread()` example.
+5. We used filtering, subsetting, merging and reshaping (`pivot_longer()` wide to long, `pivot_wider()` long to wide).
+6. We created age groups with `cut()` in a separate table, only for the `pivot_wider()` example.
 7. The clean data was saved for the next sections.

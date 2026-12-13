@@ -1,0 +1,2161 @@
+---
+title: "Section 5 - Machine Learning"
+subtitle: "Differentiated Thyroid Cancer Recurrence (UCI) - IS6114 Project"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    highlight: textmate
+    code_folding: hide
+    self_contained: true
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = TRUE,
+  fig.width = 8, fig.height = 5.5,
+  fig.path = "figures/ml-", dev = "png", dpi = 300
+)
+```
+
+Random Forest is selected as a candidate because it captures nonlinear relationships and interactions without requiring a linear log-odds assumption. Logistic regression provides an interpretable comparator; Firth penalization addresses separation and sparse categories.
+
+This section develops classification models to predict thyroid cancer recurrence. The positive class is `Yes`. Model performance will be assessed on held-out data using multiple classification metrics because the target classes are imbalanced.
+
+# Data Preparation
+
+## Load Packages and Dataset
+
+```{r load-data}
+library(dplyr)
+library(ggplot2)
+library(logistf)
+library(pROC)
+library(randomForest)
+
+# Locate the cleaned dataset relative to the project directory
+relative_path <- file.path("data", "processed", "thyroid_clean.rds")
+
+# Search the working directory and its parent directories
+current_dir <- normalizePath(getwd(), winslash = "/", mustWork = TRUE)
+repeat {
+  data_path <- file.path(current_dir, relative_path)
+  if (file.exists(data_path)) break
+  parent_dir <- dirname(current_dir)
+  if (identical(parent_dir, current_dir)) {
+    stop("Dataset not found. Open the original RStudio project or move this Rmd file into the project folder. Current working directory: ", getwd())
+  }
+  current_dir <- parent_dir
+}
+
+cat("Dataset path:", data_path, "\n")
+df <- readRDS(data_path)
+dim(df)
+names(df)
+str(df)
+table(df$recurred)
+levels(df$recurred)
+colSums(is.na(df))
+```
+
+## Prepare the Modeling Dataset
+
+Response is excluded to reduce potential leakage from post-treatment information. Risk and stage are excluded to reduce potential redundancy with other clinical predictors, including TNM characteristics. Ordered tumor and lymph node categories are converted to regular factors to avoid imposing polynomial contrasts in logistic regression.
+
+```{r prepare-data}
+model_df <- df %>%
+  select(-response, -risk, -stage) %>%
+  mutate(
+    tumor = factor(tumor, ordered = FALSE),
+    lymph_node_spread = factor(lymph_node_spread, ordered = FALSE)
+  )
+
+dim(model_df)
+str(model_df)
+table(model_df$recurred)
+```
+
+## Training and Testing Split
+
+The original stratified split contained eight test records with predictor profiles identical to training records. To reduce this overlap without deleting observations, records with identical predictor values are assigned to the same partition. Candidate group splits are compared only by sample size and class balance, not model performance. The selected split targets 80% training and 20% testing, with all predictor levels represented in training. A fixed seed ensures reproducibility.
+
+```{r split-data}
+predictor_names <- setdiff(names(model_df), "recurred")
+
+# Assign identical predictor profiles to the same group
+profile_id <- model_df %>%
+  group_by(across(all_of(predictor_names))) %>%
+  group_indices()
+
+groups <- unique(profile_id)
+group_rows <- split(seq_len(nrow(model_df)), profile_id)
+group_sizes <- lengths(group_rows)
+group_yes <- vapply(group_rows, function(i) {
+  sum(model_df$recurred[i] == "Yes")
+}, integer(1))
+
+# Identify factor levels that must be present in training
+factor_vars <- predictor_names[vapply(
+  model_df[predictor_names], is.factor, logical(1)
+)]
+
+set.seed(123)
+best_score <- Inf
+best_test <- NULL
+
+# Search for a balanced group split without using model performance
+for (i in seq_len(2000)) {
+  selected <- sample(seq_along(group_rows),
+                     size = round(0.20 * length(groups)))
+  n_yes <- sum(group_yes[selected])
+  n_no <- sum(group_sizes[selected]) - n_yes
+  if (n_yes == 0 || n_no == 0) next
+
+  score <- abs(n_yes / sum(model_df$recurred == "Yes") - 0.20) +
+    abs(n_no / sum(model_df$recurred == "No") - 0.20)
+  if (score >= best_score) next
+
+  candidate_test <- unlist(group_rows[selected], use.names = FALSE)
+  candidate_train <- setdiff(seq_len(nrow(model_df)), candidate_test)
+
+  all_levels_present <- all(vapply(factor_vars, function(v) {
+    all(unique(model_df[[v]]) %in% model_df[[v]][candidate_train])
+  }, logical(1)))
+
+  if (!all_levels_present) next
+  best_score <- score
+  best_test <- candidate_test
+}
+
+if (is.null(best_test)) stop("No suitable grouped split found.")
+
+test_index <- sort(best_test)
+train_index <- setdiff(seq_len(nrow(model_df)), test_index)
+train_data <- model_df[train_index, ]
+test_data <- model_df[test_index, ]
+
+stopifnot(length(intersect(train_index, test_index)) == 0,
+          nrow(train_data) + nrow(test_data) == nrow(model_df),
+          length(intersect(profile_id[train_index],
+                           profile_id[test_index])) == 0)
+
+cat("Unique predictor profiles:", length(groups), "\n")
+dim(train_data)
+dim(test_data)
+table(train_data$recurred)
+table(test_data$recurred)
+round(prop.table(table(train_data$recurred)) * 100, 2)
+round(prop.table(table(test_data$recurred)) * 100, 2)
+```
+
+## Data Overlap Check
+
+Identical records across partitions may inflate performance if they represent repeated observations. Without patient identifiers, identical records cannot be assumed to belong to the same patient. The following check counts test records matching training records, both with and without the outcome column.
+
+```{r overlap-check}
+full_matches <- semi_join(test_data, train_data, by = names(model_df))
+predictor_names <- setdiff(names(model_df), "recurred")
+predictor_matches <- semi_join(test_data, train_data, by = predictor_names)
+
+cat("Test records matching complete training records:", nrow(full_matches), "\n")
+cat("Test records matching training predictors:", nrow(predictor_matches), "\n")
+```
+
+```{r verify-overlap}
+stopifnot(nrow(full_matches) == 0,
+          nrow(predictor_matches) == 0)
+```
+
+The grouped split prevents identical predictor profiles from appearing in both partitions. It does not establish patient-level independence because patient identifiers are unavailable.
+
+# Cross-Validation Design
+
+To improve model reliability and satisfy the project requirements,
+5-fold group-aware cross-validation is performed on the training
+dataset only. Records with identical predictor profiles are assigned
+to the same fold to reduce potential data leakage.
+
+The test dataset is excluded from cross-validation and
+hyperparameter tuning.
+```{r check-rare-levels}
+train_profile_id <- profile_id[train_index]
+
+# Identify rare categorical levels in training data
+
+rare_level_summary <- bind_rows(
+  lapply(factor_vars, function(v) {
+
+    data.frame(
+      Variable = v,
+      Level = as.character(train_data[[v]]),
+      Profile = train_profile_id
+    ) %>%
+      group_by(Variable, Level) %>%
+      summarise(
+        Records = n(),
+        Unique_Profiles = n_distinct(Profile),
+        .groups = "drop"
+      )
+
+  })
+)
+
+# Display levels with fewer than 5 unique profiles
+
+rare_levels <- rare_level_summary %>%
+  filter(Unique_Profiles < 5) %>%
+  arrange(Unique_Profiles, Records)
+
+print(rare_levels, n = Inf)
+
+# Identify levels occurring in only one profile
+
+single_profile_levels <- rare_level_summary %>%
+  filter(Unique_Profiles == 1)
+
+print(single_profile_levels, n = Inf)
+
+```
+
+## Group-Aware 5-Fold Cross-Validation
+```{r create-cv-folds}
+
+set.seed(123)
+
+k <- 5
+
+
+# Summarize training groups
+cv_groups <- data.frame(
+  profile = train_profile_id,
+  outcome = train_data$recurred
+) %>%
+  group_by(profile) %>%
+  summarise(
+    n = n(),
+    yes = sum(outcome == "Yes"),
+    no = sum(outcome == "No"),
+    .groups = "drop"
+  )
+
+# Search for balanced group-aware folds
+best_cv_score <- Inf
+best_fold_id <- NULL
+
+for (i in seq_len(2000)) {
+
+  candidate <- sample(
+    rep(seq_len(k), length.out = nrow(cv_groups))
+  )
+
+  candidate_id <- candidate[
+    match(train_profile_id, cv_groups$profile)
+  ]
+
+  fold_counts <- table(
+    factor(candidate_id, levels = seq_len(k)),
+    train_data$recurred
+  )
+
+  # Both outcome classes must appear in every fold
+  if (any(fold_counts == 0)) next
+
+  # Measure class balance across folds
+  expected <- colSums(fold_counts) / k
+
+  score <- sum(
+    abs(sweep(fold_counts, 2, expected, "-"))
+  )
+
+  if (score < best_cv_score) {
+    best_cv_score <- score
+    best_fold_id <- candidate_id
+  }
+}
+
+if (is.null(best_fold_id)) {
+  stop("No suitable grouped CV folds were found.")
+}
+
+fold_id <- best_fold_id
+
+# Create validation indices for each fold
+cv_folds <- lapply(seq_len(k), function(f) {
+  which(fold_id == f)
+})
+
+names(cv_folds) <- paste0("Fold", seq_len(k))
+
+cat("Number of folds:", k, "\n")
+
+cat("Training records:", nrow(train_data), "\n")
+
+cat("Unique training profiles:",
+    length(unique(train_profile_id)), "\n")
+
+cat("Fold balance score:", best_cv_score, "\n")
+
+```
+
+
+## Fold Distribution and Validation
+
+```{r validate-cv-folds}
+
+# Display class distribution across folds
+fold_summary <- data.frame(
+  Fold = fold_id,
+  Outcome = train_data$recurred
+) %>%
+  group_by(Fold) %>%
+  summarise(
+    Total = n(),
+    No = sum(Outcome == "No"),
+    Yes = sum(Outcome == "Yes"),
+    Recurrence_Percent = round(Yes / Total * 100, 2),
+    .groups = "drop"
+  )
+
+print(fold_summary)
+
+# Verify that predictor profiles do not overlap
+cv_overlap <- vapply(seq_len(k), function(f) {
+
+  validation_profiles <- unique(
+    train_profile_id[fold_id == f]
+  )
+
+  training_profiles <- unique(
+    train_profile_id[fold_id != f]
+  )
+
+  length(intersect(
+    validation_profiles,
+    training_profiles
+  ))
+
+}, integer(1))
+
+overlap_summary <- data.frame(
+  Fold = seq_len(k),
+  Overlapping_Profiles = cv_overlap
+)
+
+print(overlap_summary)
+
+# Verify that every training record belongs to one fold
+stopifnot(
+  length(fold_id) == nrow(train_data),
+  all(cv_overlap == 0),
+  sum(fold_summary$Total) == nrow(train_data),
+  all(fold_summary$Yes > 0),
+  all(fold_summary$No > 0)
+)
+
+cat("Cross-validation fold checks passed.\n")
+
+```
+
+The five folds preserve the grouped structure of the training data
+while maintaining a balanced distribution of recurrence outcomes.
+These folds will be reused for model comparison and Random Forest
+hyperparameter tuning to ensure a consistent evaluation procedure.
+
+## Handling Unseen Categorical Levels
+
+Rare categorical levels may be absent from individual
+cross-validation training partitions.
+
+To address this issue, unseen validation levels are mapped
+to the most frequent observed category in the corresponding
+training partition.
+
+This preprocessing is performed independently within each
+fold, without using validation outcomes or test data.
+
+```{r handle-unseen-levels}
+
+prepare_fold_data <- function(training, validation) {
+
+  training <- as.data.frame(training)
+  validation <- as.data.frame(validation)
+
+  replacements <- data.frame(
+    Variable = character(),
+    Unseen_Level = character(),
+    Replacement = character(),
+    Records = integer()
+  )
+
+  for (v in factor_vars) {
+
+    train_values <- as.character(training[[v]])
+    val_values <- as.character(validation[[v]])
+
+    observed_levels <- unique(train_values)
+
+    # Most frequent category in fold training data
+    fallback_level <- names(
+      sort(table(train_values), decreasing = TRUE)
+    )[1]
+
+    # Identify unseen validation categories
+    unseen <- setdiff(
+      unique(val_values),
+      observed_levels
+    )
+
+    if (length(unseen) > 0) {
+
+      for (level in unseen) {
+
+        affected <- sum(val_values == level)
+
+        replacements <- rbind(
+          replacements,
+          data.frame(
+            Variable = v,
+            Unseen_Level = level,
+            Replacement = fallback_level,
+            Records = affected
+          )
+        )
+
+        val_values[val_values == level] <-
+          fallback_level
+      }
+    }
+
+    training[[v]] <- factor(
+      train_values,
+      levels = observed_levels
+    )
+
+    validation[[v]] <- factor(
+      val_values,
+      levels = observed_levels
+    )
+  }
+
+  list(
+    training = training,
+    validation = validation,
+    replacements = replacements
+  )
+}
+
+# Prepare all cross-validation partitions
+
+cv_partitions <- lapply(seq_len(k), function(f) {
+
+  prepare_fold_data(
+    training = train_data[fold_id != f, ],
+    validation = train_data[fold_id == f, ]
+  )
+
+})
+
+names(cv_partitions) <- paste0("Fold", seq_len(k))
+
+# Summarize categorical replacements
+
+replacement_summary <- bind_rows(
+  lapply(seq_len(k), function(f) {
+
+    cv_partitions[[f]]$replacements %>%
+      mutate(Fold = f)
+
+  })
+)
+
+print(replacement_summary)
+
+cat(
+  "Total validation values replaced:",
+  sum(replacement_summary$Records),
+  "\n"
+)
+
+```
+
+This fold-specific preprocessing prevents prediction errors
+caused by unseen categorical levels while preserving the
+original dataset. However, predictions for rare categories
+should be interpreted cautiously.
+
+# Cross-Validation and Hyperparameter Tuning
+
+## Cross-Validation Evaluation Metrics
+
+The models are evaluated using accuracy, precision,
+recall, specificity, F1-score, balanced accuracy,
+and ROC-AUC.
+
+F1-score is selected as the primary tuning metric
+because it balances precision and recall for the
+minority recurrence class.
+
+```{r cv-evaluation-function}
+
+calculate_cv_metrics <- function(actual,
+                                 predicted,
+                                 probabilities) {
+
+  actual <- factor(
+    actual,
+    levels = c("No", "Yes")
+  )
+
+  predicted <- factor(
+    predicted,
+    levels = c("No", "Yes")
+  )
+
+  stopifnot(
+    length(actual) == length(predicted),
+    length(actual) == length(probabilities),
+    !anyNA(actual),
+    !anyNA(predicted),
+    !anyNA(probabilities)
+  )
+
+  cm <- table(
+    Actual = actual,
+    Predicted = predicted
+  )
+
+  tn <- as.numeric(cm["No", "No"])
+  fp <- as.numeric(cm["No", "Yes"])
+  fn <- as.numeric(cm["Yes", "No"])
+  tp <- as.numeric(cm["Yes", "Yes"])
+
+  safe_divide <- function(a, b) {
+    if (b == 0) return(0)
+    a / b
+  }
+
+  accuracy <- safe_divide(
+    tp + tn,
+    tp + tn + fp + fn
+  )
+
+  precision <- safe_divide(tp, tp + fp)
+
+  recall <- safe_divide(tp, tp + fn)
+
+  specificity <- safe_divide(tn, tn + fp)
+
+  f1 <- safe_divide(
+    2 * precision * recall,
+    precision + recall
+  )
+
+  balanced_accuracy <- (
+    recall + specificity
+  ) / 2
+
+  roc_object <- pROC::roc(
+    response = actual,
+    predictor = probabilities,
+    levels = c("No", "Yes"),
+    direction = "<",
+    quiet = TRUE
+  )
+
+  auc_value <- as.numeric(
+    pROC::auc(roc_object)
+  )
+
+  data.frame(
+    Accuracy = accuracy,
+    Precision = precision,
+    Recall = recall,
+    Specificity = specificity,
+    F1 = f1,
+    Balanced_Accuracy = balanced_accuracy,
+    AUC = auc_value
+  )
+}
+
+```
+
+## Random Forest Hyperparameter Tuning
+
+A grid search is conducted using five-fold group-aware
+cross-validation on the training dataset.
+
+The hyperparameters evaluated are the number of trees
+(ntree), the number of candidate predictors at each
+split (mtry), and the minimum terminal node size
+(nodesize).
+
+The configuration with the highest mean F1-score
+is selected.
+
+```{r rf-hyperparameter-tuning, cache=FALSE}
+
+set.seed(123)
+
+# Define the hyperparameter search space
+
+rf_grid <- expand.grid(
+  ntree = c(200, 500, 1000),
+  mtry = c(2, 3, 4, 5),
+  nodesize = c(1, 3, 5)
+)
+
+cat(
+  "Number of configurations:",
+  nrow(rf_grid),
+  "\n"
+)
+
+cat(
+  "Total model fits:",
+  nrow(rf_grid) * k,
+  "\n"
+)
+
+# Store fold-level results
+
+rf_cv_results <- vector(
+  "list",
+  nrow(rf_grid) * k
+)
+
+result_index <- 1
+
+# Evaluate every hyperparameter configuration
+
+for (g in seq_len(nrow(rf_grid))) {
+
+  params <- rf_grid[g, ]
+
+  for (f in seq_len(k)) {
+
+    fold_train <- cv_partitions[[f]]$training
+    fold_valid <- cv_partitions[[f]]$validation
+
+    set.seed(123 + f)
+
+    # Train Random Forest
+
+    rf_cv_model <- randomForest::randomForest(
+      recurred ~ .,
+      data = fold_train,
+      ntree = params$ntree,
+      mtry = params$mtry,
+      nodesize = params$nodesize,
+      importance = FALSE
+    )
+
+    # Predict recurrence probabilities
+
+    rf_cv_prob <- predict(
+      rf_cv_model,
+      newdata = fold_valid,
+      type = "prob"
+    )[, "Yes"]
+
+    # Apply a fixed classification threshold
+
+    rf_cv_pred <- factor(
+      ifelse(rf_cv_prob >= 0.5, "Yes", "No"),
+      levels = c("No", "Yes")
+    )
+
+    # Evaluate the current fold
+
+    metrics <- calculate_cv_metrics(
+      actual = fold_valid$recurred,
+      predicted = rf_cv_pred,
+      probabilities = rf_cv_prob
+    )
+
+    rf_cv_results[[result_index]] <- cbind(
+      data.frame(
+        Configuration = g,
+        Fold = f,
+        ntree = params$ntree,
+        mtry = params$mtry,
+        nodesize = params$nodesize
+      ),
+      metrics
+    )
+
+    result_index <- result_index + 1
+  }
+
+  cat(
+    "Completed configuration",
+    g, "of", nrow(rf_grid), "\n"
+  )
+}
+
+# Combine all cross-validation results
+
+rf_cv_results <- bind_rows(rf_cv_results)
+
+# Verify that all configurations were evaluated
+
+stopifnot(
+  nrow(rf_cv_results) == nrow(rf_grid) * k
+)
+
+cat("Random Forest grid search completed.\n")
+
+```
+
+## Selection of Optimal Hyperparameters
+
+The cross-validation results are aggregated across
+the five folds. Configurations are ranked by mean
+F1-score, followed by mean ROC-AUC and balanced
+accuracy.
+
+```{r select-best-rf-parameters}
+
+rf_tuning_summary <- rf_cv_results %>%
+  group_by(ntree, mtry, nodesize) %>%
+  summarise(
+    Mean_Accuracy = mean(Accuracy),
+    Mean_Precision = mean(Precision),
+    Mean_Recall = mean(Recall),
+    Mean_Specificity = mean(Specificity),
+    Mean_F1 = mean(F1),
+    SD_F1 = sd(F1),
+    Mean_Balanced_Accuracy = mean(
+      Balanced_Accuracy
+    ),
+    Mean_AUC = mean(AUC),
+    SD_AUC = sd(AUC),
+    .groups = "drop"
+  ) %>%
+  arrange(
+    desc(Mean_F1),
+    desc(Mean_AUC),
+    desc(Mean_Balanced_Accuracy),
+    ntree,
+    mtry,
+    nodesize
+  )
+
+# Display the top 10 configurations
+
+knitr::kable(
+  head(rf_tuning_summary, 10),
+  digits = 4,
+  caption = paste(
+    "Top 10 Random Forest configurations",
+    "ranked by cross-validation F1-score"
+  )
+)
+
+# Select the best configuration
+
+best_rf_params <- rf_tuning_summary[1, ]
+
+print(best_rf_params, width = Inf)
+
+cat(
+  "Best ntree:",
+  best_rf_params$ntree,
+  "\n"
+)
+
+cat(
+  "Best mtry:",
+  best_rf_params$mtry,
+  "\n"
+)
+
+cat(
+  "Best nodesize:",
+  best_rf_params$nodesize,
+  "\n"
+)
+
+cat(
+  "Best mean CV F1-score:",
+  round(best_rf_params$Mean_F1, 4),
+  "\n"
+)
+
+cat(
+  "Mean CV ROC-AUC:",
+  round(best_rf_params$Mean_AUC, 4),
+  "\n"
+)
+
+```
+
+## Firth Logistic Regression Cross-Validation
+
+Firth logistic regression is evaluated using the same
+five group-aware cross-validation folds used for
+Random Forest.
+
+Firth's penalized likelihood method is used to address
+separation and reduce small-sample estimation bias.
+
+Both models use the same evaluation metrics and a
+classification threshold of 0.5 to ensure a consistent
+comparison.
+
+```{r firth-cross-validation}
+
+firth_cv_results <- vector("list", k)
+
+firth_cv_predictions <- vector("list", k)
+
+for (f in seq_len(k)) {
+
+  # Retrieve the prepared fold datasets
+
+  fold_train <- cv_partitions[[f]]$training
+  fold_valid <- cv_partitions[[f]]$validation
+
+  # Create binary outcome for Firth regression
+
+  fold_train$recurred_binary <- ifelse(
+    fold_train$recurred == "Yes", 1, 0
+  )
+
+  # Define predictor formula
+
+  firth_cv_formula <- reformulate(
+    termlabels = predictor_names,
+    response = "recurred_binary"
+  )
+
+  # Train Firth logistic regression
+
+  firth_cv_model <- logistf::logistf(
+    formula = firth_cv_formula,
+    data = fold_train,
+    firth = TRUE,
+    pl = FALSE,
+    control = logistf::logistf.control(
+      maxit = 1000,
+      maxstep = 1
+    )
+  )
+
+  # Check model convergence
+
+  convergence <- firth_cv_model$conv
+
+  convergence_ok <- all(
+    is.finite(convergence)
+  ) && all(abs(convergence) < 1e-5)
+
+  # Predict recurrence probabilities
+
+  firth_cv_prob <- predict(
+    firth_cv_model,
+    newdata = fold_valid,
+    type = "response"
+  )
+
+  stopifnot(
+    all(is.finite(firth_cv_prob)),
+    all(firth_cv_prob >= 0),
+    all(firth_cv_prob <= 1)
+  )
+
+  # Convert probabilities into predicted classes
+
+  firth_cv_pred <- factor(
+    ifelse(
+      firth_cv_prob >= 0.5,
+      "Yes",
+      "No"
+    ),
+    levels = c("No", "Yes")
+  )
+
+  # Calculate evaluation metrics
+
+  metrics <- calculate_cv_metrics(
+    actual = fold_valid$recurred,
+    predicted = firth_cv_pred,
+    probabilities = firth_cv_prob
+  )
+
+  # Store fold-level metrics
+
+  firth_cv_results[[f]] <- cbind(
+    data.frame(
+      Fold = f,
+      Convergence_OK = convergence_ok
+    ),
+    metrics
+  )
+
+  # Store validation predictions
+
+  firth_cv_predictions[[f]] <- data.frame(
+    Record_Index = cv_folds[[f]],
+    Fold = f,
+    Actual = fold_valid$recurred,
+    Predicted = firth_cv_pred,
+    Probability = firth_cv_prob
+  )
+
+  cat(
+    "Completed Firth fold", f,
+    "of", k,
+    "| Convergence:", convergence_ok,
+    "\n"
+  )
+}
+
+# Combine results
+
+firth_cv_results <- bind_rows(
+  firth_cv_results
+)
+
+firth_cv_predictions <- bind_rows(
+  firth_cv_predictions
+)
+
+# Verify complete cross-validation
+
+stopifnot(
+  nrow(firth_cv_results) == k,
+  nrow(firth_cv_predictions) == nrow(train_data),
+  !anyDuplicated(
+    firth_cv_predictions$Record_Index
+  )
+)
+
+knitr::kable(
+  firth_cv_results,
+  digits = 4,
+  caption = "Firth logistic regression CV results"
+)
+
+if (!all(firth_cv_results$Convergence_OK)) {
+  warning(
+    "Review Firth convergence before model comparison."
+  )
+}
+
+cat("Firth cross-validation completed.\n")
+
+
+```
+
+## Firth Cross-Validation Summary
+
+```{r firth-cv-summary}
+
+firth_cv_summary <- firth_cv_results %>%
+  summarise(
+    Mean_Accuracy = mean(Accuracy),
+    Mean_Precision = mean(Precision),
+    Mean_Recall = mean(Recall),
+    Mean_Specificity = mean(Specificity),
+    Mean_F1 = mean(F1),
+    SD_F1 = sd(F1),
+    Mean_Balanced_Accuracy = mean(
+      Balanced_Accuracy
+    ),
+    Mean_AUC = mean(AUC),
+    SD_AUC = sd(AUC)
+  )
+
+knitr::kable(
+  firth_cv_summary,
+  digits = 4,
+  caption = paste(
+    "Mean performance of Firth logistic regression",
+    "across five cross-validation folds"
+  )
+)
+
+print(firth_cv_summary)
+
+```
+
+
+## Cross-Validation Model Comparison
+
+Both models are compared using mean performance
+across the same five validation folds.
+
+Mean F1-score is the primary model selection metric,
+followed by ROC-AUC and balanced accuracy.
+
+```{r cv-model-comparison}
+
+cv_model_comparison <- bind_rows(
+
+  firth_cv_summary %>%
+    mutate(
+      Model = "Firth Logistic Regression"
+    ),
+
+  best_rf_params %>%
+    select(
+      Mean_Accuracy,
+      Mean_Precision,
+      Mean_Recall,
+      Mean_Specificity,
+      Mean_F1,
+      SD_F1,
+      Mean_Balanced_Accuracy,
+      Mean_AUC,
+      SD_AUC
+    ) %>%
+    mutate(
+      Model = "Random Forest"
+    )
+
+) %>%
+  select(Model, everything()) %>%
+  arrange(
+    desc(Mean_F1),
+    desc(Mean_AUC),
+    desc(Mean_Balanced_Accuracy)
+  )
+
+knitr::kable(
+  cv_model_comparison,
+  digits = 4,
+  caption = "Cross-validation comparison of both models"
+)
+
+print(cv_model_comparison)
+
+# Select the preferred model using CV results
+
+if (all(firth_cv_results$Convergence_OK)) {
+
+  selected_cv_model <- cv_model_comparison$Model[1]
+
+  cat(
+    "Selected model based on cross-validation:",
+    selected_cv_model,
+    "\n"
+  )
+
+} else {
+
+  selected_cv_model <- NA_character_
+
+  cat(
+    "Model selection pending convergence review.\n"
+  )
+}
+
+```
+
+## Cross-Validation Performance Visualization
+
+```{r cv-performance-plot}
+
+# Select the main performance metrics
+
+metric_columns <- c(
+  "Mean_Accuracy",
+  "Mean_Precision",
+  "Mean_Recall",
+  "Mean_Specificity",
+  "Mean_F1",
+  "Mean_Balanced_Accuracy",
+  "Mean_AUC"
+)
+
+metric_labels <- c(
+  "Accuracy",
+  "Precision",
+  "Recall",
+  "Specificity",
+  "F1-Score",
+  "Balanced Accuracy",
+  "ROC-AUC"
+)
+
+# Convert comparison results into long format
+
+cv_plot_data <- bind_rows(
+  lapply(seq_along(metric_columns), function(i) {
+
+    data.frame(
+      Model = cv_model_comparison$Model,
+      Metric = metric_labels[i],
+      Score = cv_model_comparison[[metric_columns[i]]]
+    )
+
+  })
+)
+
+cv_plot_data$Metric <- factor(
+  cv_plot_data$Metric,
+  levels = metric_labels
+)
+
+# Create comparison plot
+
+cv_performance_plot <- ggplot(
+  cv_plot_data,
+  aes(
+    x = Metric,
+    y = Score,
+    fill = Model
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.1f%%", Score * 100)
+    ),
+    position = position_dodge(width = 0.8),
+    vjust = -0.4,
+    size = 3
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Random Forest" = "#257de0",
+      "Firth Logistic Regression" = "#f47230"
+    )
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1.08),
+    breaks = seq(0, 1, 0.2),
+    labels = function(x) paste0(x * 100, "%")
+  ) +
+  labs(
+    title = "Cross-Validation Model Comparison",
+    subtitle = "Group-Aware 5-Fold Cross-Validation",
+    x = NULL,
+    y = "Mean Performance",
+    fill = "Model",
+    caption = paste(
+      "Results are based on the training dataset only.",
+      "F1-score is the primary selection metric."
+    )
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(
+      angle = 25,
+      hjust = 1
+    ),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+print(cv_performance_plot)
+
+# Save the figure
+
+dir.create(
+  "figures",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+ggsave(
+  filename = "figures/ml_cv_model_comparison.png",
+  plot = cv_performance_plot,
+  width = 11,
+  height = 6,
+  dpi = 300
+)
+
+```
+## Export Cross-Validation Results
+
+```{r export-cv-results}
+
+dir.create(
+  "outputs",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+write.csv(
+  fold_summary,
+  "outputs/ml_cv_fold_distribution.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  replacement_summary,
+  "outputs/ml_cv_rare_level_handling.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  rf_cv_results,
+  "outputs/ml_rf_cv_results.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  rf_tuning_summary,
+  "outputs/ml_rf_tuning_summary.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  best_rf_params,
+  "outputs/ml_best_rf_parameters.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  firth_cv_results,
+  "outputs/ml_firth_cv_results.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  cv_model_comparison,
+  "outputs/ml_cv_model_comparison.csv",
+  row.names = FALSE
+)
+
+cat(
+  "Cross-validation results exported successfully.\n"
+)
+
+list.files(
+  "outputs",
+  pattern = "^ml_"
+)
+
+```
+# Logistic Regression Models
+
+## Standard Logistic Regression
+
+A conventional logistic regression model is fitted as an initial diagnostic model.
+
+```{r standard-logistic}
+logistic_model <- glm(
+  recurred ~ .,
+  data = train_data,
+  family = binomial(link = "logit")
+)
+summary(logistic_model)
+```
+
+The initial model produced extremely large standard errors for several coefficients, suggesting separation and unstable maximum likelihood estimates. Its coefficients should not be relied upon for inference.
+
+## Separation Diagnosis
+
+```{r separation-diagnosis}
+categorical_vars <- names(train_data)[
+  sapply(train_data, is.factor) & names(train_data) != "recurred"
+]
+
+for (var in categorical_vars) {
+  cat("\nVariable:", var, "\n")
+  print(table(train_data[[var]], train_data$recurred))
+}
+```
+
+Several predictor levels contain observations from only one outcome class, including T1a, T4b, and M1 in the initial training split. This supports the diagnosis of separation. Sparse categories also contribute to uncertainty.
+
+## Firth Logistic Regression
+
+Firth's penalized likelihood method is used to obtain finite coefficient estimates in the presence of separation while retaining the selected predictors.
+
+```{r firth-logistic}
+train_firth <- train_data %>%
+  mutate(recurred = ifelse(recurred == "Yes", 1, 0))
+
+table(train_firth$recurred)
+
+firth_model <- logistf(
+  recurred ~ .,
+  data = train_firth,
+  control = logistf.control(maxit = 1000, maxstep = 0.5,
+                            lconv = 1e-5, gconv = 1e-5, xconv = 1e-5),
+  plcontrol = logistpl.control(maxit = 1000)
+)
+summary(firth_model)
+
+# Inspect convergence diagnostics
+firth_model$conv
+
+# Check the full-model convergence criteria
+convergence_limits <- c(1e-5, 1e-5, 1e-5)
+convergence_ok <- all(is.finite(firth_model$conv)) &&
+  all(abs(firth_model$conv) <= convergence_limits)
+cat("Full-model convergence check:", convergence_ok, "\n")
+```
+
+The full-model convergence diagnostics and any warnings about profile likelihood confidence limits must be reviewed before accepting the model. Increasing iterations does not guarantee convergence.
+
+Compared with standard logistic regression, the initial Firth fit produced substantially smaller standard errors. Some confidence intervals remain wide, reflecting limited information in sparse categories. Associations are conditional on the other predictors and should not be interpreted as causal effects. Predictive superiority cannot be established without evaluation on held-out data.
+
+## Model Prediction
+
+The fitted model estimates the probability of recurrence. A prespecified threshold of 0.5 is used to convert probabilities into class labels. Predictions are generated only if the full-model convergence check passes. Any confidence-limit warnings must still be reviewed before inference.
+
+```{r firth-prediction}
+if (!convergence_ok) stop("Review Firth convergence before prediction.")
+
+firth_prob <- predict(
+  firth_model,
+  newdata = test_data %>% select(-recurred),
+  type = "response"
+)
+
+stopifnot(length(firth_prob) == nrow(test_data),
+          all(is.finite(firth_prob)),
+          all(firth_prob >= 0 & firth_prob <= 1))
+
+firth_pred <- factor(
+  ifelse(firth_prob >= 0.5, "Yes", "No"),
+  levels = c("No", "Yes")
+)
+
+head(firth_prob, 10)
+table(firth_pred)
+table(test_data$recurred)
+summary(firth_prob)
+sum(is.na(firth_prob))
+```
+## Model Evaluation
+
+The Firth Logistic Regression model is evaluated using the
+held-out test dataset. A confusion matrix and multiple
+classification metrics are used to assess predictive
+performance, with recurrence (Yes) defined as the positive class.
+
+Because the dataset is imbalanced, accuracy alone is not
+sufficient to evaluate model performance.
+```{r firth-confusion-matrix}
+
+# Create the confusion matrix
+firth_cm <- table(
+  Predicted = firth_pred,
+  Actual = test_data$recurred
+)
+
+# Display the confusion matrix
+firth_cm
+
+# Extract confusion matrix values
+TP <- firth_cm["Yes", "Yes"]
+TN <- firth_cm["No", "No"]
+FP <- firth_cm["Yes", "No"]
+FN <- firth_cm["No", "Yes"]
+
+# Display the results
+cat("True Positives:", TP, "\n")
+cat("True Negatives:", TN, "\n")
+cat("False Positives:", FP, "\n")
+cat("False Negatives:", FN, "\n")
+```
+### Classification Performance Metrics
+
+The model is evaluated using accuracy, precision, recall,
+specificity, F1-score, and error rate.
+
+Recall is particularly important in this study because
+false negatives represent recurrence cases that the model
+fails to identify.
+
+```{r firth-metrics}
+firth_test_metrics <- calculate_cv_metrics(test_data$recurred, firth_pred, firth_prob)
+accuracy <- firth_test_metrics$Accuracy
+precision <- firth_test_metrics$Precision
+recall <- firth_test_metrics$Recall
+specificity <- firth_test_metrics$Specificity
+f1_score <- firth_test_metrics$F1
+balanced_accuracy <- firth_test_metrics$Balanced_Accuracy
+error_rate <- 1 - accuracy
+baseline_class <- names(which.max(table(train_data$recurred)))
+baseline_accuracy <- mean(test_data$recurred == baseline_class)
+knitr::kable(cbind(firth_test_metrics, Error_Rate = error_rate, Baseline_Accuracy = baseline_accuracy), digits = 4)
+```
+### Confusion Matrix Visualization
+```{r firth-cm-plot}
+
+# Convert confusion matrix into a data frame
+
+cm_df <- as.data.frame(firth_cm)
+
+# Visualize the confusion matrix
+
+ggplot(cm_df, aes(
+  x = Actual,
+  y = Predicted,
+  fill = Freq
+)) +
+  geom_tile(color = "white", linewidth = 1.5) +
+  geom_text(
+    aes(label = Freq),
+    size = 7,
+    fontface = "bold"
+  ) +
+  scale_fill_gradient(
+    low = "#FFF3E0",
+    high = "#F47230"
+  ) +
+  scale_y_discrete(limits = c("Yes", "No")) +
+  labs(
+    title = "Firth Logistic Regression",
+    subtitle = "Confusion Matrix on the Test Dataset",
+    x = "Actual Class",
+    y = "Predicted Class",
+    fill = "Count"
+  ) +
+  coord_equal() +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid = element_blank()
+  )
+```
+### ROC Curve and AUC
+
+The Receiver Operating Characteristic (ROC) curve
+illustrates the trade-off between sensitivity and the
+false positive rate across different classification
+thresholds.
+
+The Area Under the Curve (AUC) measures the model's
+ability to distinguish between recurrence and
+non-recurrence cases.
+ 
+```{r firth-roc}
+
+# Calculate the ROC curve
+
+firth_roc <- roc(
+  response = test_data$recurred,
+  predictor = firth_prob,
+  levels = c("No", "Yes"),
+  direction = "<",
+  quiet = TRUE
+)
+
+# Calculate AUC
+
+firth_auc <- as.numeric(auc(firth_roc))
+
+cat("Firth Logistic Regression AUC:",
+    round(firth_auc, 4), "\n")
+
+# Visualize the ROC curve
+
+ggroc(
+  firth_roc,
+  legacy.axes = TRUE,
+  color = "#F47230",
+  linewidth = 1.2
+) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  labs(
+    title = "ROC Curve - Firth Regression",
+    subtitle = paste("AUC =", round(firth_auc, 4)),
+    x = "False Positive Rate (1 - Specificity)",
+    y = "True Positive Rate (Sensitivity)"
+  ) +
+  coord_equal() +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+```
+### Interpretation of Firth Logistic Regression Results
+
+The Firth Logistic Regression model achieved an accuracy
+of `r sprintf("%.2f%%", 100 * accuracy)`, precision of `r sprintf("%.2f%%", 100 * precision)`, recall of `r sprintf("%.2f%%", 100 * recall)`, and
+an F1-score of `r sprintf("%.2f%%", 100 * f1_score)`.
+
+The ROC-AUC value of `r sprintf("%.4f", firth_auc)` indicates excellent
+discrimination between recurrence and non-recurrence cases.
+
+The model correctly classified `r TP + TN` out of `r nrow(test_data)` test records.
+However, `r FN` recurrence cases were incorrectly classified
+as non-recurrence.
+
+Although the results are promising, the relatively small
+test dataset and lack of external validation limit the
+generalizability of the findings.
+
+# Random Forest
+
+The final Random Forest model is trained on all `r nrow(train_data)` training records. Grid search evaluates `r nrow(rf_grid)` configurations across `r nrow(rf_cv_results)` fits. The selected configuration uses `r best_rf_params$ntree` trees, mtry = `r best_rf_params$mtry`, and nodesize = `r best_rf_params$nodesize`, with mean CV F1 = `r sprintf("%.4f", best_rf_params$Mean_F1)` and AUC = `r sprintf("%.4f", best_rf_params$Mean_AUC)`.
+
+## Model Training
+```{r rf-training}
+
+set.seed(123)
+
+# Train the final Random Forest model
+# using the optimal CV hyperparameters
+
+rf_model <- randomForest::randomForest(
+  recurred ~ .,
+  data = train_data,
+  ntree = best_rf_params$ntree,
+  mtry = best_rf_params$mtry,
+  nodesize = best_rf_params$nodesize,
+  importance = TRUE
+)
+
+print(rf_model)
+
+```
+
+## Random Forest Test Set Predictions
+
+The tuned Random Forest model is evaluated on the
+held-out test dataset using a fixed classification
+threshold of 0.5.
+
+```{r rf-test-predictions}
+
+# Predict recurrence probabilities
+
+rf_prob <- predict(
+  rf_model,
+  newdata = test_data,
+  type = "prob"
+)[, "Yes"]
+
+# Convert probabilities into predicted classes
+
+rf_pred <- factor(
+  ifelse(rf_prob >= 0.5, "Yes", "No"),
+  levels = c("No", "Yes")
+)
+
+# Validate predictions
+
+stopifnot(
+  length(rf_prob) == nrow(test_data),
+  length(rf_pred) == nrow(test_data),
+  !anyNA(rf_prob),
+  !anyNA(rf_pred),
+  all(rf_prob >= 0),
+  all(rf_prob <= 1)
+)
+
+cat("Test records:", nrow(test_data), "\n")
+
+cat("Predicted records:", length(rf_pred), "\n")
+
+print(table(rf_pred))
+
+# Confusion matrix
+
+rf_confusion_matrix <- table(
+  Actual = test_data$recurred,
+  Predicted = rf_pred
+)
+
+print(rf_confusion_matrix)
+
+```
+## Random Forest Test Set Performance
+
+```{r rf-test-performance}
+
+rf_test_metrics <- calculate_cv_metrics(
+  actual = test_data$recurred,
+  predicted = rf_pred,
+  probabilities = rf_prob
+)
+
+knitr::kable(
+  rf_test_metrics,
+  digits = 4,
+  caption = "Tuned Random Forest test set performance"
+)
+
+print(rf_test_metrics)
+
+```
+
+## Model Evaluation
+
+### Confusion Matrix
+```{r rf-confusion-matrix}
+# Create Random Forest confusion matrix
+
+rf_cm <- t(rf_confusion_matrix)
+
+# Display confusion matrix
+
+rf_cm
+
+# Extract confusion matrix values
+
+rf_TP <- rf_cm["Yes", "Yes"]
+rf_TN <- rf_cm["No", "No"]
+rf_FP <- rf_cm["Yes", "No"]
+rf_FN <- rf_cm["No", "Yes"]
+
+# Display results
+
+cat("True Positives:", rf_TP, "\n")
+cat("True Negatives:", rf_TN, "\n")
+cat("False Positives:", rf_FP, "\n")
+cat("False Negatives:", rf_FN, "\n")
+```
+
+### Classification Performance Metrics
+
+The Random Forest model is evaluated using the same
+classification metrics as the Firth Logistic Regression
+model to ensure a consistent comparison.
+
+Accuracy, precision, recall, specificity, F1-score,
+error rate, and balanced accuracy are calculated
+using the held-out test dataset.
+
+```{r rf-metrics}
+rf_accuracy <- rf_test_metrics$Accuracy
+rf_precision <- rf_test_metrics$Precision
+rf_recall <- rf_test_metrics$Recall
+rf_specificity <- rf_test_metrics$Specificity
+rf_f1_score <- rf_test_metrics$F1
+rf_balanced_accuracy <- rf_test_metrics$Balanced_Accuracy
+rf_error_rate <- 1 - rf_accuracy
+```
+
+### Confusion Matrix Visualization
+```{r rf-cm-plot}
+
+# Convert confusion matrix into a data frame
+
+rf_cm_df <- as.data.frame(rf_cm)
+
+# Visualize the confusion matrix
+
+ggplot(rf_cm_df, aes(
+  x = Actual,
+  y = Predicted,
+  fill = Freq
+)) +
+  geom_tile(color = "white", linewidth = 1.5) +
+  geom_text(
+    aes(label = Freq),
+    size = 7,
+    fontface = "bold"
+  ) +
+  scale_fill_gradient(
+    low = "#E3F2FD",
+    high = "#257DE0"
+  ) +
+  scale_y_discrete(limits = c("Yes", "No")) +
+  labs(
+    title = "Random Forest",
+    subtitle = "Confusion Matrix on the Test Dataset",
+    x = "Actual Class",
+    y = "Predicted Class",
+    fill = "Count"
+  ) +
+  coord_equal() +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid = element_blank()
+  )
+```
+
+### ROC Curve and AUC
+
+The ROC curve and AUC are used to evaluate the
+discriminative ability of the Random Forest model
+across different classification thresholds.
+
+```{r rf-roc}
+# Calculate Random Forest ROC curve
+
+rf_roc <- pROC::roc(
+  response = test_data$recurred,
+  predictor = rf_prob,
+  levels = c("No", "Yes"),
+  direction = "<",
+  quiet = TRUE
+)
+
+# Calculate AUC
+
+rf_auc <- as.numeric(pROC::auc(rf_roc))
+
+cat("Random Forest AUC:",
+    round(rf_auc, 4), "\n")
+
+# Visualize ROC curve
+
+pROC::ggroc(
+  rf_roc,
+  legacy.axes = TRUE,
+  color = "#257DE0",
+  linewidth = 1.2
+) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  labs(
+    title = "ROC Curve - Random Forest",
+    subtitle = paste("AUC =", round(rf_auc, 4)),
+    x = "False Positive Rate (1 - Specificity)",
+    y = "True Positive Rate (Sensitivity)"
+  ) +
+  coord_equal() +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+## Variable Importance
+
+Variable importance analysis is performed to identify
+the predictors that contribute most to the predictive
+performance of the Random Forest model.
+
+Two importance measures are considered: Mean Decrease
+Accuracy and Mean Decrease Gini.
+
+Mean Decrease Accuracy is used as the primary measure
+for ranking and visualizing predictor importance.
+
+Variable importance reflects predictive contribution
+rather than causal relationships. The default scaled Mean Decrease Accuracy scores are standardized importance measures, not percentages.
+
+### Variable Importance Table and Visualization
+
+```{r rf-variable-importance}
+
+# Extract variable importance
+
+rf_importance <- as.data.frame(
+  randomForest::importance(rf_model)
+)
+
+# Add variable names
+
+rf_importance$Variable <- rownames(rf_importance)
+
+# Select and rank importance measures
+
+rf_importance <- rf_importance %>%
+  dplyr::select(
+    Variable,
+    MeanDecreaseAccuracy,
+    MeanDecreaseGini
+  ) %>%
+  dplyr::arrange(desc(MeanDecreaseAccuracy))
+
+rownames(rf_importance) <- NULL
+
+# Display variable importance table
+
+print(rf_importance)
+
+# Display the five most important predictors
+
+head(rf_importance, 5)
+
+# Visualize variable importance
+
+ggplot(
+  rf_importance,
+  aes(
+    x = reorder(Variable, MeanDecreaseAccuracy),
+    y = MeanDecreaseAccuracy
+  )
+) +
+  geom_col(
+    fill = "#257DE0",
+    width = 0.7
+  ) +
+  geom_text(
+    aes(
+      label = round(MeanDecreaseAccuracy, 2),
+      hjust = ifelse(MeanDecreaseAccuracy >= 0,
+                     -0.15, 1.15)
+    ),
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.15, 0.20))
+  ) +
+  labs(
+    title = "Random Forest - Variable Importance",
+    subtitle = "Ranked by Mean Decrease Accuracy",
+    x = "Predictor",
+    y = "Mean Decrease Accuracy"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+### Interpretation of Variable Importance
+
+The three highest-ranked predictors are `r paste(head(rf_importance$Variable, 3), collapse = ", ")`, with scaled Mean Decrease Accuracy scores of `r paste(sprintf("%.2f", head(rf_importance$MeanDecreaseAccuracy, 3)), collapse = ", ")`, respectively. These rankings describe the fitted model, not causal effects or clinical importance. Correlated predictors and sparse categories may affect the rankings.
+
+# Model Comparison
+
+The Firth Logistic Regression and Random Forest models
+are compared using the same held-out test dataset.
+
+Multiple performance metrics are considered to identify
+the strengths and limitations of each model.
+
+## Performance Comparison Table
+
+```{r final-test-model-comparison}
+
+# Combine test results
+
+final_test_comparison <- bind_rows(
+
+  firth_test_metrics %>%
+    mutate(
+      Model = "Firth Logistic Regression"
+    ),
+
+  rf_test_metrics %>%
+    mutate(
+      Model = "Random Forest"
+    )
+
+) %>%
+  select(Model, everything())
+
+# Add classification error rate
+
+final_test_comparison <- final_test_comparison %>%
+  mutate(
+    Error_Rate = 1 - Accuracy
+  )
+
+# Display final comparison
+
+knitr::kable(
+  final_test_comparison,
+  digits = 4,
+  caption = "Final test set performance comparison"
+)
+
+print(final_test_comparison)
+
+cat(
+  "Preferred model based on cross-validation:",
+  selected_cv_model,
+  "\n"
+)
+
+```
+
+
+```{r model-comparison}
+# Create model comparison table
+
+model_comparison <- data.frame(
+  Metric = c(
+    "Accuracy",
+    "Precision",
+    "Recall",
+    "Specificity",
+    "F1-Score",
+    "Balanced Accuracy",
+    "Error Rate",
+    "ROC-AUC"
+  ),
+  Firth = c(
+    accuracy,
+    precision,
+    recall,
+    specificity,
+    f1_score,
+    balanced_accuracy,
+    error_rate,
+    firth_auc
+  ),
+  Random_Forest = c(
+    rf_accuracy,
+    rf_precision,
+    rf_recall,
+    rf_specificity,
+    rf_f1_score,
+    rf_balanced_accuracy,
+    rf_error_rate,
+    rf_auc
+  )
+)
+
+# Convert values to percentages
+
+model_comparison$Firth <- round(
+  model_comparison$Firth * 100, 2
+)
+
+model_comparison$Random_Forest <- round(
+  model_comparison$Random_Forest * 100, 2
+)
+```
+
+
+## Performance Comparison Visualization
+
+```{r comparison-plot, fig.width=9, fig.height=6.5}
+
+# Prepare comparison data for visualization
+
+comparison_plot_df <- rbind(
+  data.frame(
+    Metric = model_comparison$Metric,
+    Model = "Firth Logistic Regression",
+    Percentage = model_comparison$Firth
+  ),
+  data.frame(
+    Metric = model_comparison$Metric,
+    Model = "Random Forest",
+    Percentage = model_comparison$Random_Forest
+  )
+)
+
+# Exclude error rate from the main performance chart
+
+comparison_plot_df <- comparison_plot_df %>%
+  filter(Metric != "Error Rate")
+
+# Set metric order
+
+comparison_plot_df$Metric <- factor(
+  comparison_plot_df$Metric,
+  levels = rev(c(
+    "Accuracy",
+    "Precision",
+    "Recall",
+    "Specificity",
+    "F1-Score",
+    "Balanced Accuracy",
+    "ROC-AUC"
+  ))
+)
+
+# Visualize model performance
+
+ggplot(
+  comparison_plot_df,
+  aes(
+    x = Metric,
+    y = Percentage,
+    fill = Model
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = sprintf("%.2f", Percentage)),
+    position = position_dodge(width = 0.8),
+    hjust = -0.1,
+    size = 3
+  ) +
+  coord_flip() +
+  scale_fill_manual(
+    values = c(
+      "Firth Logistic Regression" = "#F47230",
+      "Random Forest" = "#257DE0"
+    )
+  ) +
+  scale_y_continuous(
+    limits = c(0, 110),
+    breaks = seq(0, 100, 20)
+  ) +
+  labs(
+    title = "Model Performance Comparison",
+    subtitle = "Evaluation on the Held-out Test Dataset",
+    x = NULL,
+    y = "Performance (%)",
+    fill = "Model"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom",
+    panel.grid.major.y = element_blank()
+  )
+
+```
+
+## ROC Curve Comparison
+
+The ROC curves of both models are plotted together
+to compare their discriminative performance across
+different classification thresholds.
+```{r combined-roc}
+
+# Combine ROC curves
+
+roc_models <- list(
+  "Firth Logistic Regression" = firth_roc,
+  "Random Forest" = rf_roc
+)
+
+# Visualize both ROC curves
+
+pROC::ggroc(
+  roc_models,
+  legacy.axes = TRUE,
+  linewidth = 1.2
+) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Firth Logistic Regression" = "#F47230",
+      "Random Forest" = "#257DE0"
+    ),
+    labels = c(
+      paste0(
+        "Firth (AUC = ",
+        round(firth_auc, 4), ")"
+      ),
+      paste0(
+        "Random Forest (AUC = ",
+        round(rf_auc, 4), ")"
+      )
+    )
+  ) +
+  labs(
+    title = "ROC Curve Comparison",
+    subtitle = "Firth Logistic Regression vs. Random Forest",
+    x = "False Positive Rate (1 - Specificity)",
+    y = "True Positive Rate (Sensitivity)",
+    color = "Model"
+  ) +
+  coord_equal() +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom",
+    legend.direction = "vertical"
+  )
+```
+## Export Final Model Results
+
+```{r export-final-model-results}
+
+dir.create(
+  "outputs",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+write.csv(
+  final_test_comparison,
+  "outputs/ml_final_test_comparison.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  as.data.frame(rf_confusion_matrix),
+  "outputs/ml_rf_test_confusion_matrix.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(
+    Selected_Model = selected_cv_model,
+    ntree = best_rf_params$ntree,
+    mtry = best_rf_params$mtry,
+    nodesize = best_rf_params$nodesize,
+    CV_F1 = best_rf_params$Mean_F1,
+    CV_AUC = best_rf_params$Mean_AUC,
+    Test_Accuracy = rf_test_metrics$Accuracy,
+    Test_F1 = rf_test_metrics$F1,
+    Test_AUC = rf_test_metrics$AUC
+  ),
+  "outputs/ml_final_selected_model.csv",
+  row.names = FALSE
+)
+
+write.csv(rf_importance, "outputs/ml_rf_variable_importance.csv", row.names = FALSE)
+write.csv(as.data.frame(t(firth_cm)), "outputs/ml_firth_test_confusion_matrix.csv", row.names = FALSE)
+cat("Final model results exported successfully.\n")
+
+```
+# Discussion
+
+## Model Performance Interpretation
+
+Random Forest achieved mean CV F1 of `r sprintf("%.4f", best_rf_params$Mean_F1)` and AUC of `r sprintf("%.4f", best_rf_params$Mean_AUC)`, compared with `r sprintf("%.4f", firth_cv_summary$Mean_F1)` and `r sprintf("%.4f", firth_cv_summary$Mean_AUC)` for Firth logistic regression. Both models used the same group-aware folds and threshold of 0.5.
+
+On the test set, Random Forest achieved accuracy of `r sprintf("%.2f%%", 100 * rf_accuracy)`, precision of `r sprintf("%.2f%%", 100 * rf_precision)`, recall of `r sprintf("%.2f%%", 100 * rf_recall)`, specificity of `r sprintf("%.2f%%", 100 * rf_specificity)`, F1 of `r sprintf("%.4f", rf_f1_score)` and AUC of `r sprintf("%.4f", rf_auc)`. Firth achieved accuracy of `r sprintf("%.2f%%", 100 * accuracy)`, precision of `r sprintf("%.2f%%", 100 * precision)`, recall of `r sprintf("%.2f%%", 100 * recall)`, specificity of `r sprintf("%.2f%%", 100 * specificity)`, F1 of `r sprintf("%.4f", f1_score)` and AUC of `r sprintf("%.4f", firth_auc)`. The majority-class baseline accuracy is `r sprintf("%.2f%%", 100 * baseline_accuracy)`.
+
+Random Forest identified `r rf_TP` of `r sum(test_data$recurred == "Yes")` recurrence cases, missing `r rf_FN`; Firth identified `r TP`, missing `r FN`. These descriptive differences do not establish statistically significant superiority. Test performance may differ from CV performance because of sampling variability and the small test set.
+
+## Model Selection
+
+The preferred model is **`r selected_cv_model`**, selected by mean cross-validation F1, with AUC and balanced accuracy as tie-breakers. The updated test results were not used to revise the selected hyperparameters. The test set had already been examined during earlier project iterations, so its results are not a pristine independent confirmation.
+
+## Key Predictors
+
+The leading predictors in the tuned Random Forest are `r paste(head(rf_importance$Variable, 3), collapse = ", ")`. Their scaled importance scores are `r paste(sprintf("%.2f", head(rf_importance$MeanDecreaseAccuracy, 3)), collapse = ", ")`. These scores are not percentages and do not establish causation.
+
+# Limitations
+
+1. **Sample size and imbalance:** The dataset contains `r nrow(model_df)` records, including `r sum(model_df$recurred == "Yes")` recurrence cases. Only `r nrow(test_data)` records are used for testing, limiting precision.
+2. **Validation:** A single grouped train-test split and one five-fold grouped CV design were used. The same CV folds were used for tuning and model selection, so the winning CV estimate may be optimistic. Earlier test results were already examined; no external validation was performed.
+3. **Sparse categories:** Unseen validation categories were mapped to the modal category in the corresponding fold training data. This is a computational fallback, not a claim of clinical equivalence. In particular, mapping Posterior adenopathy to No may distort that record's prediction. Sparse levels also contribute to separation and uncertain coefficient estimates.
+4. **Patient independence:** Identical predictor profiles were kept together, but patient identifiers were unavailable; patient-level independence cannot be confirmed.
+5. **Predictor selection:** Response was excluded to reduce potential post-treatment leakage; risk and stage were excluded to reduce redundancy. The timing of all remaining predictors relative to prediction was not independently verified.
+6. **Clinical applicability:** Calibration, clinical utility and external generalizability were not established. This academic model is not ready for clinical deployment.
+7. **OOB estimates:** Random Forest OOB error is an internal diagnostic and does not enforce the group-aware separation used in CV.
+
+# Future Work
+
+Future research should use larger independent patient datasets, repeated or nested group-aware CV, clinically justified handling of rare categories, calibration assessment and threshold selection using validation data only. External validation is needed before considering clinical applications.
+
+# Conclusion
+
+This study compared Firth logistic regression and Random Forest for differentiated thyroid cancer recurrence prediction. Firth addressed separation in conventional logistic regression, while Random Forest captured nonlinear predictor relationships. Group-aware splitting and five-fold CV reduced identical-profile overlap. Random Forest hyperparameters were tuned using a training-only grid search.
+
+The preferred model, **`r selected_cv_model`**, was selected using CV F1. The tuned Random Forest achieved test accuracy of `r sprintf("%.2f%%", 100 * rf_accuracy)`, recall of `r sprintf("%.2f%%", 100 * rf_recall)`, F1 of `r sprintf("%.4f", rf_f1_score)` and AUC of `r sprintf("%.4f", rf_auc)`. Its leading predictors were `r paste(head(rf_importance$Variable, 3), collapse = ", ")`. The results support further investigation, not clinical deployment.
+
+# Reproducibility Information
+
+The following session information documents the R environment and package versions used in this analysis.
+
+```{r session-info}
+sessionInfo()
+```

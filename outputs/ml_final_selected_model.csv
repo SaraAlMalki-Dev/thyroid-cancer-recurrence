@@ -1,0 +1,2 @@
+"Selected_Model","ntree","mtry","nodesize","CV_F1","CV_AUC","Test_Accuracy","Test_F1","Test_AUC"
+"Random Forest",200,3,3,0.777254440961338,0.917290008498114,0.935064935064935,0.883720930232558,0.967768595041322

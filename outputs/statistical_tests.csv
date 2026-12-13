@@ -1,0 +1,7 @@
+"Variable","Test","P_Value","Adjusted_P_Value","Significant"
+"Age","Mann-Whitney U",3.55345802311497e-05,3.55345802311497e-05,"Yes"
+"Gender","Chi-square",3.45885177385895e-10,6.9177035477179e-10,"Yes"
+"Risk","Chi-square",4.50781577510182e-46,2.25390788755091e-45,"Yes"
+"Stage","Fisher's Exact",7.00797394698072e-20,2.10239218409422e-19,"Yes"
+"Adenopathy","Fisher's Exact",1.17215192552871e-32,4.68860770211486e-32,"Yes"
+"Response","Chi-square",8.86312378046348e-67,5.31787426827809e-66,"Yes"
