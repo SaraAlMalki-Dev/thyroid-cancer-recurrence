@@ -1,6 +1,6 @@
 # Differentiated Thyroid Cancer Recurrence – Data Analytics Project
 
-**Course:** IS 6114 – Data Analytics · Information Systems Department, Al Imam Mohammad ibn Saud Islamic University · First Semester 2026/2027
+**Course:**  Data Analytics · Information Systems Department, 2026/2027
 
 ## Problem
 Can we predict whether a patient with differentiated thyroid cancer will experience **recurrence**, using the demographic, clinical and pathological information recorded at diagnosis and after initial treatment?
@@ -10,11 +10,9 @@ This is a supervised **binary classification** task. The target is `Recurred` (Y
 ## Dataset
 | | |
 |---|---|
-| Source | [UCI Machine Learning Repository – Differentiated Thyroid Cancer Recurrence (ID 915)](https://archive.ics.uci.edu/dataset/915/differentiated+thyroid+cancer+recurrence) |
-| Creators | Borzooei, S. & Tarokhian, A. (2023). DOI: [10.24432/C5632J](https://doi.org/10.24432/C5632J) |
+| Source | [UCI Machine Learning Repository – Differentiated Thyroid Cancer Recurrence (ID 915)](https://archive.ics.uci.edu/dataset/915/differentiated+thyroid+cancer+recurrence) 
 | Size | 383 patients × 17 columns (16 features + 1 target) |
 | Types | 1 numeric (Age), 16 categorical (binary, nominal, ordinal) |
-| Missing values | None |
 | Target | No: 275 (71.8%) · Yes: 108 (28.2%) |
 
 ## Repository structure
