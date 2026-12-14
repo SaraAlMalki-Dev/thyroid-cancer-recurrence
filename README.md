@@ -265,7 +265,9 @@ thyroid-cancer-recurrence/
 │   ├── raw/
 │   └── processed/
 ├── figures/
-└── outputs/
+├── outputs/
+└── docs/
+    └── Thyroid-Cancer-Recurrence-Report.pdf
 ```
 
 | Directory | Description |
@@ -274,6 +276,7 @@ thyroid-cancer-recurrence/
 | [data/processed](data/processed/) | Cleaned analytical datasets |
 | [figures](figures/) | EDA, statistical, and machine learning visualizations |
 | [outputs](outputs/) | Statistical results, model metrics, and exported outputs |
+| [docs](docs/) | Final academic project report (PDF) |
 
 ## 9. Reproducibility
 
@@ -375,6 +378,21 @@ Imam Mohammad Ibn Saud Islamic University
 - [randomForest Package](https://cran.r-project.org/package=randomForest)
 - [pROC Package](https://cran.r-project.org/package=pROC)
 - [R Markdown Documentation](https://rmarkdown.rstudio.com/)
+
+## 14. Final Project Report
+
+The final academic report provides a comprehensive overview of the project, including:
+
+- Research background and problem definition.
+- Dataset description and data preparation.
+- Exploratory data analysis and visualizations.
+- Statistical hypothesis testing and adjusted regression analysis.
+- Machine learning methodology and model evaluation.
+- Results, discussion, and methodological limitations.
+- Conclusions, recommendations, and future research.
+- Reproducibility documentation and supplementary appendices.
+
+**[Download the Final Project Report (PDF)](docs/Thyroid-Cancer-Recurrence-Report.pdf)**
 
 ---
 
